@@ -25,6 +25,31 @@ PREF_CHAVE = {"en": "av", "es": "es_av", "de": "de_av"}               # ids dos 
 CHAVE_RADAR = {"en": "", "es": "es:", "de": "de:"}
 SUFIXO = {"en": "", "es": "_es", "de": "_de"}                         # sufixo de arquivo (lipsync etc.)
 
+# Modelo do faster-whisper por idioma (finalizar.py). Um modelo que não está no PC cai para
+# WHISPER_MODELO_RESERVA sem erro e sem baixar nada (o turbo só entra quando já estiver em cache).
+WHISPER_MODELO = {"en": "small", "es": "large-v3-turbo", "de": "large-v3-turbo"}
+WHISPER_MODELO_RESERVA = "small"
+
+# Verbo e palavra do CTA falado (selo ancorado no verbo). Grafia já normalizada: minúsculas, sem acento.
+CTA_VERBOS = {
+    "en": ("comment", "comments", "commenting", "commented"),
+    "es": ("comenta", "comente", "comentar", "comentame", "comentenme", "comenten", "comentalo"),
+    "de": ("kommentiere", "kommentier", "kommentiert", "kommentieren", "kommentiers"),
+}
+CTA_PALAVRA = {"en": ("yes",), "es": ("si",), "de": ("ja",)}
+
+# Vícios de fala removidos na limpeza (finalizar.py), nunca quando a palavra está no roteiro.
+# Comparados depois da normalização (sem acento): "äh" vira "ah". No espanhol "eh" fica de fora (é legítimo).
+VICIOS = {
+    "en": ("aa", "aaa", "aaaa", "ah", "ahh", "ee", "eee", "eeee", "eh", "er", "erm", "hm", "hmm", "mhm",
+           "oh", "ohh", "oo", "ooo", "oooo", "uh", "uhh", "uhhh", "um", "umm", "ummm"),
+    "es": ("ehh", "ehhh", "eeh", "eee", "mmm", "mm", "mhm", "hmm", "hm", "emm", "emmm", "umm", "ummm",
+           "ahh", "aaa", "uhh", "ehm"),
+    "de": ("äh", "ähm", "äähm", "öhm", "öh", "hm", "hmm", "mhm", "mm", "mmm", "ehm", "ähh"),
+}
+# Falhas de voz típicas do Veo (iguais em todo idioma)
+FALHAS_VOZ_VEO = ("oshou", "oshow", "ooohhss", "oohs", "aah", "aahs", "uuh", "uuhs")
+
 
 def norm(valor, padrao: str = PADRAO) -> str:
     """'ES', ' de ', 'Espanhol'... -> 'es' / 'de'; qualquer outra coisa -> padrao."""

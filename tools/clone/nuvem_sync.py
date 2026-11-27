@@ -22,6 +22,9 @@ RCLONE_EXE = Path(__file__).resolve().parents[1] / "nuvem_bin" / "rclone.exe"
 GH_EXE = Path(__file__).resolve().parents[1] / "nuvem_bin" / "gh.exe"
 GH_REPO = "diegoal876/kakashi-nuvem"
 GDRIVE_NUVEM = "gdrive:Non Shop/001/_kakashi_nuvem"
+# The window rodar_nuvem.PC_ATIVO_JANELA_S uses: a heartbeat on the Drive younger than this is the PC awake for the
+# Nuvem, which then quits in seconds (the workflow's own check gives it 300 s)
+PC_ATIVO_JANELA_S = 240
 _estado_sync = {
     "ultimo": 0.0,
     "mtimes": {},
@@ -30,6 +33,7 @@ _estado_sync = {
     "ultimo_vigia_gh": 0.0,
     "checou_nuvem": False,
     "encerrando": False,
+    "hb_nuvem_em": 0,  # "em" of the last heartbeat that reached the Drive (0: none yet, or the PC said it was off)
 }
 
 
@@ -194,9 +198,19 @@ def _tem_agendados_proximos(janela_s: int = 8 * 3600) -> bool:
     return False
 
 
+def _heartbeat_velho(agora: float | None = None) -> bool:
+    """True when the Nuvem would take this PC for off: no heartbeat of it reached the Drive, the last one said
+    "pc_desligado", or it is PC_ATIVO_JANELA_S old or more."""
+    em = int(_estado_sync.get("hb_nuvem_em") or 0)
+    agora = time.time() if agora is None else agora
+    return em <= 0 or agora - em >= PC_ATIVO_JANELA_S
+
+
 def _garantir_vigia_nuvem(forcar_disparo: bool = False) -> None:
-    """Trigger GitHub Actions only when explicitly requested (e.g. when the PC is shutting down),
-    so we never burn GitHub Actions minutes or send failure emails while the PC is awake."""
+    """Trigger GitHub Actions only when explicitly requested. The shutdown/sleep paths (_ao_encerrar_pc, and
+    desligar_kakashi.py on its own) always do. A forced sync (Agendar, panel start) asks only when the PC's heartbeat
+    on the Drive is stale (exportar_para_nuvem, 27/11/2026): with a fresh one the workflow just quits on the heartbeat,
+    but each run still costs Actions minutes."""
     if not forcar_disparo:
         return
     if not GH_EXE.is_file():
@@ -246,7 +260,8 @@ def _ao_encerrar_pc(manter_vivo: bool = False) -> None:
                     shutil.copy2(src_fila, nuvem / "fila.json")
                 except OSError:
                     pass
-            _rclone_cmd("copyto", str(hb), f"{GDRIVE_NUVEM}/heartbeat_pc.json", timeout=8)
+            if _rclone_cmd("copyto", str(hb), f"{GDRIVE_NUVEM}/heartbeat_pc.json", timeout=8):
+                _estado_sync["hb_nuvem_em"] = 0
             if (nuvem / "fila.json").is_file():
                 _rclone_cmd("copyto", str(nuvem / "fila.json"), f"{GDRIVE_NUVEM}/fila.json", timeout=12)
         if _tem_agendados_proximos(18 * 3600):
@@ -492,6 +507,14 @@ def importar_da_nuvem(exigir_rede: bool = False) -> tuple[bool, bool]:
                         radar.estado[campo] = radar_nuvem[campo]
                 radar._salvar()
                 mudou = True
+            # 27/11/2026: the day the Nuvem sent its short morning report. A field of its own, apart from relatorio_dia,
+            # so the PC still sends the full one; kept even without a newer collection, so the PC's next radar.json
+            # upload does not wipe it and make the Nuvem send the short one twice in a day
+            dia_nuvem = str(radar_nuvem.get("relatorio_nuvem_dia") or "")
+            if dia_nuvem > str(radar.estado.get("relatorio_nuvem_dia") or ""):
+                radar.estado["relatorio_nuvem_dia"] = dia_nuvem
+                radar._salvar()
+                mudou = True
 
     if mudou:
         postagem._log("Nuvem: postagens e leituras feitas enquanto o PC dormia foram sincronizadas.")
@@ -522,7 +545,8 @@ def exportar_para_nuvem(forcar: bool = False) -> None:
         hb = nuvem / "heartbeat_pc.json"
         _gravar_json(hb, {"em": int(agora), "hora": time.strftime("%Y-%m-%d %H:%M:%S"),
                           "hwnd": int(_estado_sync.get("hwnd_power") or 0)})
-        _rclone_cmd("copyto", str(hb), f"{GDRIVE_NUVEM}/heartbeat_pc.json", timeout=45)
+        if _rclone_cmd("copyto", str(hb), f"{GDRIVE_NUVEM}/heartbeat_pc.json", timeout=45):
+            _estado_sync["hb_nuvem_em"] = int(agora)
         return
     _estado_sync["checou_nuvem"] = True
     _estado_sync["ultimo"] = agora
@@ -558,7 +582,7 @@ def exportar_para_nuvem(forcar: bool = False) -> None:
     sincronizar_rclone = forcar or mudou_json or agora - _estado_sync["ultimo_rclone"] >= 180
     if sincronizar_rclone:
         _estado_sync["ultimo_rclone"] = agora
-        _rclone_cmd(
+        subiu = _rclone_cmd(
             "copy",
             str(nuvem),
             GDRIVE_NUVEM,
@@ -572,12 +596,15 @@ def exportar_para_nuvem(forcar: bool = False) -> None:
             "fila_nuvem.json",
             timeout=25,
         )
+        if subiu:
+            _estado_sync["hb_nuvem_em"] = int(agora)
         _estado_sync["ultimo_hb_rclone"] = agora
     elif agora - _estado_sync.get("ultimo_hb_rclone", 0.0) >= 60:
         # The heartbeat on its own every minute: GitHub Actions takes the PC for off after 4 min without it, and the
         # full upload above runs only every 3 min (Drive for desktop no longer carries it, since 13/11/2026)
         _estado_sync["ultimo_hb_rclone"] = agora
-        _rclone_cmd("copyto", str(nuvem / "heartbeat_pc.json"), f"{GDRIVE_NUVEM}/heartbeat_pc.json", timeout=40)
+        if _rclone_cmd("copyto", str(nuvem / "heartbeat_pc.json"), f"{GDRIVE_NUVEM}/heartbeat_pc.json", timeout=40):
+            _estado_sync["hb_nuvem_em"] = int(agora)
 
     v_nuvem = nuvem / "videos"
     try:
@@ -614,8 +641,11 @@ def exportar_para_nuvem(forcar: bool = False) -> None:
     if mudou_videos or forcar:
         _rclone_cmd("copy", str(v_nuvem), f"{GDRIVE_NUVEM}/videos", "--exclude", "*.tmp", timeout=120)
 
-    # Ensure a GitHub Actions container is on standby in Modo Vigia whenever upcoming scheduled posts exist
-    _garantir_vigia_nuvem(forcar_disparo=forcar)
+    # 27/11/2026: a forced sync (each "Agendar", the panel start) wakes the Nuvem only when it would take the PC for
+    # off. Before, every "Agendar" dispatched the workflow, which read the fresh heartbeat and quit, at a cost in
+    # Actions minutes. The shutdown/sleep paths still always dispatch (_ao_encerrar_pc, desligar_kakashi.py).
+    if forcar and _heartbeat_velho():
+        _garantir_vigia_nuvem(forcar_disparo=True)
 
 
 def passo_worker() -> None:

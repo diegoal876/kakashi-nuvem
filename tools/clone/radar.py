@@ -76,6 +76,8 @@ CEDO_AMOSTRA = 5            # older videos with a reading near that age, or the 
 CEDO_FOLGA_H = 18           # the widest gap between two readings that still gives the views at an age
 RESUMO_TOP = 5
 RELATORIO_REELS = 3         # reels shown per Page in the morning report
+RELATORIO_NUVEM_HORA = 9    # 27/11/2026: with the PC still off by then, the Nuvem sends the short version (America/Sao_Paulo)
+DM_POR_LINHA = 12           # Page names per line in "conferir a DM", as in the Repostagem's "Só inéditos"
 SEM_REGISTRO_TOP = 12       # videos with no avatar or copy the tab asks about: the biggest are the ones that matter
 PDF_MAX_S = 60              # to print the report
 NAVEGADORES = (r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
@@ -102,8 +104,8 @@ FASE3_BONS_PAGINA = 3       # Phase 3: the avatar good on another Page too, or t
 VENCEDOR_VIDEOS = 10        # a creative wins on the Pages together with this many videos...
 VENCEDOR_PAGINAS = 2        # ...good ones on this many Pages...
 VENCEDOR_TAXA = 5           # ...and this share of good videos (%)
-ARRISCADO_RESTRICOES = 2    # a creative that was the main one of this many restricted Pages...
-ARRISCADO_PCT = 25          # ...this share of the Pages it ran on (%), is a risk, not a winner
+ARRISCADO_RESTRICOES = 3    # a creative that was the main one of this many restricted Pages...
+ARRISCADO_PCT = 30          # ...this share of the Pages it ran on (%), is a risk, not a winner
 SEM_CRIATIVO = ("Clickbait", "Tela dividida")  # formats with no creative of their own
 REPOSTS = ("Repost", "Remix")  # Repostagem (13/11/2026): the same MP4 again, or the champion in a new format; never in the median
 DEPOIS_COLETA: list = []      # Repostagem hooks run after each collection
@@ -494,7 +496,10 @@ def coletar() -> str:
             return estado["erro"]
         registrar()
         paginas = [p for p in postagem.contas().get("paginas", []) if p.get("token")]
-        st = {"lidos": 0, "sem_rede": [], "seguidas": 0, "feitas": 0, "lendo": []}
+        # 27/11/2026: "API access blocked" on one Page used to stop the whole collection. Since 26/11 only the app of
+        # the "Avataria" profiles is blocked (one Page, Janaina F), and the 41 other Pages stopped being read with it.
+        # Now a block skips the other Pages of the same profile; only a block on a Page without profile stops it all.
+        st = {"lidos": 0, "sem_rede": [], "seguidas": 0, "feitas": 0, "lendo": [], "perfis_bloq": {}}
         parar = threading.Event()
         trava = threading.Lock()
         estado["progresso"] = {"feitas": 0, "total": len(paginas), "lendo": [], "desde": agora}
@@ -503,6 +508,13 @@ def coletar() -> str:
             if parar.is_set():
                 return
             nome = p.get("nome") or p["id"]
+            perfil = p.get("perfil_id") or ""
+            with trava:
+                if perfil and perfil in st["perfis_bloq"]:
+                    st["perfis_bloq"][perfil]["puladas"].append(nome)
+                    st["feitas"] += 1
+                    estado["progresso"].update(feitas=st["feitas"])
+                    return
             with trava:
                 st["lendo"].append(nome)
                 estado["progresso"]["lendo"] = list(st["lendo"])
@@ -513,7 +525,11 @@ def coletar() -> str:
                     st["seguidas"] = 0
             except GraphError as e:
                 with trava:
-                    if e.bloqueio:
+                    if e.bloqueio and perfil:
+                        bl = st["perfis_bloq"].setdefault(perfil, {"rotulo": p.get("perfil_rotulo") or perfil,
+                                                                   "msg": str(e), "puladas": []})
+                        bl["puladas"].append(nome)
+                    elif e.bloqueio:
                         estado["erro"] = f"Coleta interrompida: {e}"
                         parar.set()
                     elif e.code == "rede":
@@ -537,6 +553,10 @@ def coletar() -> str:
 
         with ThreadPoolExecutor(max_workers=max(1, COLETA_PARALELO), thread_name_prefix="radar-coleta") as ex:
             list(ex.map(uma, paginas))
+        if st["perfis_bloq"] and not estado["erro"]:
+            estado["erro"] = "; ".join(
+                f"Perfil {b['rotulo']} com o app bloqueado pela Meta: {len(b['puladas'])} Página(s) sem leitura "
+                f"({', '.join(b['puladas'][:6])})" for b in st["perfis_bloq"].values())
         if st["sem_rede"] and not estado["erro"]:
             estado["erro"] = (f"Sem conexão com a Meta em {len(st['sem_rede'])} Página(s), mesmo tentando 3 vezes; "
                               f"elas entram na próxima coleta: {', '.join(st['sem_rede'][:6])}")
@@ -1396,7 +1416,7 @@ def criativos_globais(linhas: list[dict], cfg: dict) -> dict[str, dict]:
         total_comm = sum(a.get("comments") or 0 for a in v)
         taxa, r = round(100 * n_bons / len(v), 1), restritas.get(c, 0)
         tendencia = _tendencia_criativo(v, bom)
-        if r >= 3 and 100 * r >= 30 * len(paginas):
+        if r >= ARRISCADO_RESTRICOES and 100 * r >= ARRISCADO_PCT * len(paginas):
             status = "arriscado"
         elif len(v) >= VENCEDOR_VIDEOS and len(com_bom) >= VENCEDOR_PAGINAS and (taxa >= VENCEDOR_TAXA or (n_bons >= 3 and total_comm >= 1000)):
             status = "vencedor"
@@ -2099,11 +2119,88 @@ def relatorio_dados(agora: int) -> dict | None:
                        "revisar": f"Fase {s.get('fase')}, mas o vídeo está sem avatar ou copy registrados"}[s["tipo"]]
     linha = lambda s, texto: {"nome": nome(s["pg"]), "regra": texto, "views": s["views"], "link": s["link"]}
     return {"agora": agora, "coleta": coleta, "fase3": fase3, "fase2": fase2, "pausadas": pausadas, "virais": virais_24h(coleta),
-            "meta": postagem.fila.get("tokens_caidos"),
+            "meta": postagem.fila.get("tokens_caidos"), "operacao": operacao_dados(S, conectadas),
+            "restricoes": [linha(s, f"suspeita de restrição: views caíram {s['queda']}%") for s in sugeridas
+                           if s["tipo"] == "restricao" and s.get("pg")],
             "voltar": [linha(s, f"Fase {s['de']} para Fase {s['para']} · views caíram {s['queda']}% ({_num(s['antes'])} para {_num(s['agora'])} de mediana)")
                        for s in voltar],
             "pendentes": [linha(s, regra(s)) for s in uma_por_pagina.values()],
             "observacao": [linha(s, f"{regra(s)} · {s['falta']}") for s in observa]}
+
+
+def _dia_mes(ts) -> str:
+    try:
+        return datetime.fromtimestamp(int(ts)).strftime("%d/%m")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _curto(texto, limite: int = 70) -> str:
+    texto = " ".join(str(texto or "").split())
+    return texto if len(texto) <= limite else texto[:limite - 1].rstrip() + "…"
+
+
+def operacao_dados(S: dict | None, conectadas: list[dict]) -> dict:
+    """27/11/2026: what postagem keeps about each Page and profile in fila.json → config, read with .get so a queue
+    without it yet says nothing. dm_conferida {page_id: "YYYY-MM-DD"}, sem_acesso {page_id: {desde, motivo}},
+    perfis_bloqueados {perfil_id: {desde, msg}}. The DM list has only the active Pages (not paused in the Roleta; every
+    connected one when there is no Roleta), and not the ones without access, which have their own line."""
+    cfg = postagem.fila.get("config") or {}
+    dicio = lambda chave: v if isinstance(v := cfg.get(chave), dict) else {}
+    dm, sem, bloq = dicio("dm_conferida"), dicio("sem_acesso"), dicio("perfis_bloqueados")
+    nomes = {str(p.get("id")): str(p.get("nome") or "").strip() for p in conectadas if p.get("id")}
+    if S:
+        casadas = roleta.casar_paginas(S, conectadas)
+        for pg, fb in casadas.items():
+            nomes.setdefault(str(fb), str((S["paginas"].get(pg) or {}).get("nome") or "").strip())
+        ativas = [str(fb) for pg, fb in casadas.items() if not (S["paginas"].get(pg) or {}).get("pausada")]
+    else:
+        ativas = list(nomes)
+    nome = lambda pid, extra=None: nomes.get(str(pid)) or str((extra or {}).get("nome") or "").strip() or str(pid)
+    sem_acesso = []
+    for pid, v in sem.items():
+        v = v if isinstance(v, dict) else {}
+        sem_acesso.append({"nome": nome(pid, v), "desde": _dia_mes(v.get("desde")), "motivo": _curto(v.get("motivo"))})
+    perfis = {str(pf.get("id")): pf for pf in postagem.contas().get("perfis") or [] if isinstance(pf, dict)}
+    bloqueados = []
+    for pfid, v in bloq.items():
+        v, pf = (v if isinstance(v, dict) else {}), perfis.get(str(pfid)) or {}
+        bloqueados.append({"rotulo": str(pf.get("rotulo") or pf.get("nome") or pfid).strip(),
+                           "desde": _dia_mes(v.get("desde")), "msg": _curto(v.get("msg"))})
+    sem_dm = sorted({nome(pid) for pid in ativas if not dm.get(pid) and pid not in sem}, key=str.lower)
+    return {"sem_acesso": sorted(sem_acesso, key=lambda x: x["nome"].lower()),
+            "perfis_bloqueados": sorted(bloqueados, key=lambda x: x["rotulo"].lower()), "sem_dm": sem_dm}
+
+
+def _entre_parenteses(*partes: str) -> str:
+    partes = [p for p in partes if p]
+    return f" ({' · '.join(partes)})" if partes else ""
+
+
+def _blocos_alertas(op: dict) -> list[str]:
+    """Profiles with the app blocked and Pages without access: at the top, they stop posting."""
+    linhas = [f"⛔ **Perfil com app bloqueado pela Meta:** {b['rotulo']}"
+              + _entre_parenteses(f"desde {b['desde']}" if b["desde"] else "", b["msg"]) for b in op.get("perfis_bloqueados") or []]
+    sem = op.get("sem_acesso") or []
+    if sem:
+        linhas.append("🚫 **Páginas sem acesso** · " + ", ".join(
+            s["nome"] + _entre_parenteses(f"desde {s['desde']}" if s["desde"] else "", s["motivo"]) for s in sem))
+    return linhas
+
+
+def _blocos_dm(op: dict) -> list[str]:
+    nomes = op.get("sem_dm") or []
+    if not nomes:
+        return []
+    grupos = [", ".join(nomes[i:i + DM_POR_LINHA]) for i in range(0, len(nomes), DM_POR_LINHA)]
+    return [f"\n💬 **Conferir a DM** ({len(nomes)} Página(s) ativa(s) sem DM conferida): {grupos[0]}", *grupos[1:]]
+
+
+def _html_operacao(op: dict | None) -> str:
+    op = op or {}
+    alertas, dm = _blocos_alertas(op), op.get("sem_dm") or []
+    html = "".join(f'<p class="alerta">{re.sub(r"[*][*](.+?)[*][*]", r"<b>\1</b>", escape(a))}</p>' for a in alertas)
+    return html + (f'<h2 class="pend">Conferir a DM: Páginas ativas sem DM conferida</h2><p>{escape(", ".join(dm))}</p>' if dm else "")
 
 
 def _extra_relatorio(f, agora: int) -> tuple[list[str], str]:
@@ -2125,6 +2222,7 @@ def relatorio_blocos(agora: int) -> list[str]:
                          + _rotulos_reel(a)) + f" ▶️ <{a['link']}>" for a in d["virais"]]
     return [f"📋 **Relatório da manhã** ({datetime.fromtimestamp(agora):%d/%m}) · números lidos em {datetime.fromtimestamp(d['coleta']):%d/%m às %H:%M}",
             *(["⚠️ **Conexão com a Meta caída:** os números abaixo podem estar atrasados."] if d["meta"] else []),
+            *_blocos_alertas(d.get("operacao") or {}),  # 27/11/2026
             # 14/11/2026: with the Pages on Repostagem the phase sections only said "Nenhuma Página nesta fase"
             *(["\n🔒 **FASE 3: avatar fixo, uma copy, 3 vídeos por dia (variações do viral)**", *([_bloco_pagina(*x) for x in d["fase3"]] or vazio)]
               if d["fase3"] or not RELATORIO_EXTRA else []),
@@ -2132,6 +2230,7 @@ def relatorio_blocos(agora: int) -> list[str]:
               if d["fase2"] or not RELATORIO_EXTRA else []),
             *[linha for f in RELATORIO_EXTRA for linha in _extra_relatorio(f, agora)[0]],
             *([f"\n⏸️ **PAUSADAS (restrição na Meta): não postar** · {', '.join(d['pausadas'])}"] if d.get("pausadas") else []),
+            *_blocos_dm(d.get("operacao") or {}),
             "\n🔥 **VIRALIZARAM NAS ÚLTIMAS 24H**", *(virais or ["Nenhum vídeo nas últimas 24h."]),
             *(["\n🔻 **Caíram muito, falta confirmar a volta de fase: não mudar nada ainda**", *voltar] if voltar else []),
             *(["\n⏳ **Bateram a meta, mas falta confirmar: não mudar nada ainda**", *pendentes] if pendentes else []),
@@ -2179,6 +2278,7 @@ tr {{ break-inside: avoid; }} td a {{ color: #1d4ed8; white-space: nowrap; }} td
 <h1>Relatório da manhã</h1>
 <p class="sub">{datetime.fromtimestamp(d["agora"]):%d/%m/%Y} · números lidos em {datetime.fromtimestamp(d["coleta"]):%d/%m às %H:%M}</p>
 {'<p class="alerta">Conexão com a Meta caída: os números abaixo podem estar atrasados.</p>' if d["meta"] else ""}
+{_html_operacao(d.get("operacao"))}
 {f'<h2 class="f3">Fase 3: avatar fixo, uma copy, 3 vídeos por dia (variações do viral)</h2>{_html_paginas(d["fase3"])}' if d["fase3"] or not RELATORIO_EXTRA else ""}
 {f'<h2 class="f2">Fase 2: manter o formato, uma copy, 1 vídeo de cada um dos 3 avatares por dia</h2>{_html_paginas(d["fase2"])}' if d["fase2"] or not RELATORIO_EXTRA else ""}
 {"".join(_extra_relatorio(f, d["agora"])[1] for f in RELATORIO_EXTRA)}
@@ -2239,6 +2339,44 @@ def enviar_relatorio() -> bool:
             time.sleep(1.2)
         enviar_discord(url, texto)
     return True
+
+
+def relatorio_nuvem_blocos(agora: int) -> list[str]:
+    """27/11/2026: the short morning report the Nuvem sends when the PC has not sent the day's one. The Nuvem has no
+    repostagem.py nor spy.py (14/11/2026: its full report went out without those blocks), so this one carries only
+    what it reads right: yesterday's views, phases and suggestions, alerts, tokens and paused Pages, with the title
+    saying it is the Nuvem's version. The PC still sends the full one when it opens."""
+    d = relatorio_dados(agora)
+    if not d:
+        return []
+    with lock:
+        ganhos = [g for p in estado["posts"].values() if p.get("views") is not None and p.get("criado")
+                  and (g := _ganho_24h(p, d["coleta"])) and g > 0]
+    with postagem.roleta_lock:
+        S = postagem.roleta_dados() or {}
+    na_repostagem = sum(1 for p in roleta.paginas(S) if not p.get("pausada") and roleta.repostagem(p))
+    op = d.get("operacao") or {}
+    texto = lambda p: f"**{p['nome']}**: {p['regra']} · {_num(p['views'])} views ▶️ <{p['link']}>"
+    fase = lambda x: f"**{x[0]}**: {x[1]}"
+    virais = [f"**{a['pagina']}**: +{_num(a['ganho'])} views ({_vez(a['score'])} o normal) ▶️ <{a['link']}>"
+              for a in d["virais"][:RESUMO_TOP]]
+    sugestoes = [texto(p) for p in d["voltar"] + d["pendentes"]]
+    return [f"📋 **Relatório da manhã · versão da Nuvem** ({datetime.fromtimestamp(agora):%d/%m}) · números lidos em "
+            f"{datetime.fromtimestamp(d['coleta']):%d/%m às %H:%M}",
+            "O PC está desligado: esta é a versão curta. O relatório completo (Repostagem e Spy) sai quando o PC ligar.",
+            *(["⚠️ **Conexão com a Meta caída:** os números abaixo podem estar atrasados."] if d["meta"] else []),
+            *_blocos_alertas(op),
+            *([f"🚨 {texto(p)}" for p in d.get("restricoes") or []]),
+            f"\n📈 **Views nas últimas 24h:** {_num(sum(ganhos))} em {len(ganhos)} vídeo(s)"
+            + (f" · {len(d['virais'])} viralizaram" if d["virais"] else ""),
+            *virais,
+            *(["\n🔒 **FASE 3**", *map(fase, d["fase3"])] if d["fase3"] else []),
+            *(["\n🟢 **FASE 2**", *map(fase, d["fase2"])] if d["fase2"] else []),
+            *([f"\n🔁 **{na_repostagem} Página(s) na Repostagem:** as vagas de hoje vêm no relatório completo do PC."]
+              if na_repostagem else []),
+            *(["\n⏳ **Sugestões: não mudar nada ainda**", *sugestoes] if sugestoes else []),
+            *([f"\n⏸️ **PAUSADAS (restrição na Meta): não postar** · {', '.join(d['pausadas'])}"] if d.get("pausadas") else []),
+            *_blocos_dm(op)]
 
 
 def enviar_discord(url: str, texto: str) -> None:
@@ -2905,6 +3043,518 @@ def _escalar_campeao(body: dict) -> str:
     return f"Avatar {avatar} ({formato}) adicionado em Rascunhos para {len(destinos)} Pagina(s) forte(s)!"
 
 
+# ─── Produção guiada por dados (27/11/2026, onda 4: itens 30, 31 e 32) ───
+# Mix de produção (quanto gerar de cada copy nos próximos dias), custo por vídeo bom (créditos do Flow ÷ vídeos bons,
+# por copy e por conta) e os parâmetros da geração (geracao.json de cada vídeo da Clonagem) como dimensões do ranking.
+# O reel é ligado ao vídeo gerado como no resto do Kakashi: pelo número do avatar e pela copy do nome ("Avatar 27 copy
+# 25"). O vídeo da Clonagem (output/clone/<base>/final/final_avatar_27.mp4) não leva a copy no nome, então ela vem do
+# geracao.json (campo copy, se houver), do nome da base ("avatar_21_copy_26") ou do MP4 de mesmo tamanho e mesmo avatar
+# na fila da Postagem ou no Drive (quem gera copia o MP4 e só troca o nome). Uma base é um vídeo de referência só, então
+# os vídeos dela sem copy achada ficam com a copy que os outros acharam.
+# Na Nuvem não existe output/clone: o custo e a aba Geração ficam vazios (e não aparecem); o mix só lê o radar, a Roleta
+# e a fila. Nada disto muda a coleta, a Repostagem ou a Roleta: só lê.
+CLONES = Path(getattr(postagem, "OUTPUT", postagem.DIR.parent)) / "clone"
+MIX_K = 10                  # peso da média de todas as copies na média de cada uma (amostra pequena puxa para ela)
+MIX_JANELA_DIAS = 7         # vídeos que entram na média de cada copy
+MIX_PISO, MIX_TETO = 3, 30  # fatia mínima e máxima de cada copy na produção (%)
+MIX_DIAS = 3                # dias de vagas que o mix cobre
+ESTOQUE_RASCUNHO_H = 72     # rascunho sem Página mais velho que isto não conta como estoque (não entra mais)
+AMOSTRA_PEQUENA = 8         # grupos com menos vídeos julgados que isto ganham o aviso de amostra pequena
+INDICE_CACHE_S = 600
+PRODUCAO_CACHE_S = 120
+DIMENSOES_GERACAO = (("modelo_imagem", "Modelo da imagem"), ("modelo_video", "Modelo do vídeo"), ("fiel", "Modo Fiel"),
+                     ("fidelidade", "Nota do Fiel"), ("voz", "Voz"), ("duracao", "Duração"),
+                     ("velocidade", "Velocidade"), ("versao_base", "Versão da base"))
+FAIXAS_DURACAO = ((20, "até 20 s"), (30, "20 a 30 s"), (45, "30 a 45 s"), (60, "45 a 60 s"))
+FAIXAS_FIDELIDADE = ("abaixo de 7", "7 a 8,9", "9 a 10", "sem nota")  # nota média das cenas (0 a 10; o Fiel aceita 7)
+COPY_NOME_RE = re.compile(r"copy[\s_-]*0*(\d+)", re.I)  # "copy 25", "copy25", "avatar_21_copy_26"
+
+
+def _copy_de(valor) -> str | None:
+    """"copy 25", "copy25", "avatar_21_copy_26", 25 -> "copy 25"."""
+    if valor is None or isinstance(valor, bool) or valor == "":
+        return None
+    if isinstance(valor, (int, float)):
+        return f"copy {int(valor)}"
+    m = COPY_NOME_RE.search(str(valor)) or re.fullmatch(r"\s*0*(\d+)\s*", str(valor))
+    return f"copy {int(m.group(1))}" if m else None
+
+
+def _num_copia(c: str) -> int:
+    m = re.search(r"\d+", c or "")
+    return int(m.group()) if m else 0
+
+
+def _real(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _ler_json(f: Path) -> dict:
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _quando_ts(valor) -> float | None:
+    """Data do geracao.json (timestamp ou ISO) em timestamp."""
+    if (n := _real(valor)) is not None:
+        return n
+    if isinstance(valor, str) and valor.strip():
+        try:
+            return datetime.fromisoformat(valor.strip().replace("Z", "")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _arquivos_com_copy() -> list[tuple[str, str, int]]:
+    """(avatar, copy, tamanho) dos MP4 com nome "Avatar N copy X": a fila da Postagem (fonte_tam é o tamanho do arquivo
+    do Drive) e as pastas do Drive (a raiz e o _Rodízio de cada idioma, sem subpastas)."""
+    out = []
+    with postagem.lock:
+        itens = [dict(i) for i in postagem.fila.get("itens", [])]
+        drive = (postagem.fila.get("config") or {}).get("pasta_drive")
+    for i in itens:
+        if i.get("repost_de") or i.get("origem") == "repostagem":
+            continue
+        av, cp, tam = postagem._avatar(i.get("nome") or ""), _copy_de(i.get("nome")), i.get("fonte_tam")
+        if av and cp and isinstance(tam, int) and tam > 0:
+            out.append((av, cp, tam))
+    if drive:
+        pasta = Path(drive)
+        for d in (pasta, *(pasta / r for r in idiomas.RODIZIO.values())):
+            try:
+                if not d.is_dir():
+                    continue
+                for f in d.glob("*.mp4"):
+                    av, cp = postagem._avatar(f.name), _copy_de(f.name)
+                    if av and cp:
+                        out.append((av, cp, f.stat().st_size))
+            except OSError:
+                continue
+    return out
+
+
+_cache_indice: dict = {}
+
+
+def indice_geracao(clones: Path | None = None) -> list[dict]:
+    """Um item por vídeo gerado na Clonagem (pasta final/<avatar>/ com geracao.json ou custo.json): base, avatar, idioma,
+    copy, créditos, conta do Flow, data e o geracao.json. Sem output/clone (Nuvem), lista vazia. Cache de INDICE_CACHE_S."""
+    raiz = Path(clones or CLONES)
+    chave = (str(raiz), int(time.time()) // INDICE_CACHE_S)
+    if chave in _cache_indice:
+        return _cache_indice[chave]
+    try:
+        bases = sorted(d for d in raiz.iterdir() if d.is_dir() and not d.name.startswith("_")) if raiz.is_dir() else []
+    except OSError:
+        bases = []
+    out, tamanhos = [], None
+    for base in bases:
+        final = base / "final"
+        try:
+            pastas = sorted(p for p in final.iterdir() if p.is_dir()) if final.is_dir() else []
+        except OSError:
+            continue
+        plano, itens = None, []
+        for pasta in pastas:
+            g, c = _ler_json(pasta / "geracao.json"), _ler_json(pasta / "custo.json")
+            if not g and not c:
+                continue
+            m = re.search(r"\d+", str(g.get("avatar") or c.get("avatar") or pasta.name))
+            if not m:
+                continue
+            try:
+                st = (final / f"final_{pasta.name}.mp4").stat()
+                tam, mtime = st.st_size, st.st_mtime
+            except OSError:
+                tam = mtime = None
+            cred = _real(g.get("creditos_gastos"))
+            if cred is None:
+                cred = _real(c.get("custo_medido"))
+            conta = g.get("conta")
+            if not conta:  # o custo.json não diz a conta; a base com conta fixa diz
+                plano = _ler_json(base / "clone_plan.json") if plano is None else plano
+                conta = plano.get("conta_fixa")
+            itens.append({"base": base.name, "nome": pasta.name, "avatar": str(int(m.group())),
+                          "idioma": idiomas.norm(g.get("idioma") or c.get("idioma") or idiomas.de_nome(pasta.name)),
+                          "copy": _copy_de(g.get("copy") or g.get("copia")), "creditos": cred,
+                          "conta": str(conta) if conta else None,
+                          "data": _quando_ts(g.get("data")) or _quando_ts(c.get("at")) or mtime,
+                          "geracao": g or None, "tamanho": tam})
+        if not itens:
+            continue
+        copy_base = _copy_de(base.name) if COPY_NOME_RE.search(base.name) else None
+        achadas: Counter = Counter(i["copy"] for i in itens if i["copy"])
+        if not copy_base and any(not i["copy"] for i in itens):
+            if tamanhos is None:
+                tamanhos = {}
+                try:
+                    for av, cp, t in _arquivos_com_copy():
+                        tamanhos.setdefault((av, t), cp)
+                except Exception:
+                    pass
+            for i in itens:
+                if not i["copy"] and i["tamanho"] and (cp := tamanhos.get((i["avatar"], i["tamanho"]))):
+                    i["copy"] = cp
+                    achadas[cp] += 1
+        copy_base = copy_base or (achadas.most_common(1)[0][0] if achadas else None)
+        for i in itens:
+            i["copy"] = i["copy"] or copy_base
+        out.extend(itens)
+    _cache_indice.clear()
+    _cache_indice[chave] = out
+    return out
+
+
+def _linhas_do_idioma(lang: str, agora: int) -> tuple[dict, dict, list[dict]]:
+    """(posts, config, linhas do analisar) de um idioma, com cópias tiradas sob o lock do radar e a conta fora dele."""
+    idiomas_d = _idiomas_dest()
+    with lock:
+        posts = {k: dict(p) for k, p in estado["posts"].items() if idiomas_d.get(p.get("dest"), "en") == lang}
+        cfg = dict(estado["config"])
+    return posts, cfg, analisar(posts, cfg, agora)[0]
+
+
+def ligar_geracao(indice: list[dict], linhas: list[dict], idioma: str, cfg: dict, agora: int) -> list[dict]:
+    """Cada vídeo gerado do idioma com o reel dele: mesmo avatar e mesma copy, inédito, postado depois de gerado (o de
+    mais views, se houver mais de um). Julgado = reel com MADURO_H ou mais numa Página com média pronta, como no ranking.
+    Bom = o corte de vídeo bom do radar (_bom, ver Limites e métricas)."""
+    bom = _bom(cfg)
+    por: dict[tuple, list] = {}
+    for a in linhas:
+        if not a.get("repost") and a.get("avatar") and SO_COPIA_RE.match(a.get("formato") or ""):
+            por.setdefault((str(a["avatar"]), a["formato"]), []).append(a)
+    out = []
+    for g in indice:
+        if g["idioma"] != idioma:
+            continue
+        cands = [a for a in por.get((g["avatar"], g["copy"]), [])
+                 if not g.get("data") or a["criado"] >= g["data"] - 3600] if g["copy"] else []
+        reel = max(cands, key=lambda a: a["views"] or 0) if cands else None
+        julgado = bool(reel) and agora - reel["criado"] >= MADURO_H * 3600 and reel["motivo"] != "poucos dados"
+        out.append({**g, "reel": reel["key"] if reel else None, "pagina": reel["pagina"] if reel else None,
+                    "views": (reel["views"] or 0) if reel else None, "comments": reel.get("comments") if reel else None,
+                    "postado": bool(reel), "julgado": julgado, "bom": julgado and bool(bom(reel))})
+    return out
+
+
+def custo_por_bom(ligados: list[dict]) -> dict | None:
+    """Créditos do Flow por vídeo bom, por copy e por conta. Só entram no custo os vídeos já julgados (reel com 24h+):
+    um vídeo gerado e ainda não postado não teve a chance de ser bom (os créditos dele aparecem à parte). None sem
+    créditos registrados."""
+    com = [g for g in ligados if g.get("creditos") is not None]
+    if not com:
+        return None
+
+    def agrupar(campo: str, vazio: str) -> list[dict]:
+        grupos: dict[str, list] = {}
+        for g in com:
+            grupos.setdefault(g.get(campo) or vazio, []).append(g)
+        linhas = []
+        for chave, lista in grupos.items():
+            jul = [g for g in lista if g["julgado"]]
+            cred = sum(g["creditos"] for g in jul)
+            bons = sum(1 for g in jul if g["bom"])
+            linhas.append({"chave": chave, "gerados": len(lista), "creditos_total": round(sum(g["creditos"] for g in lista)),
+                           "postados": sum(1 for g in lista if g["postado"]), "julgados": len(jul), "creditos": round(cred),
+                           "bons": bons, "custo_por_bom": round(cred / bons) if bons else None,
+                           "custo_por_video": round(cred / len(jul)) if jul else None,
+                           "pequena": len(jul) < AMOSTRA_PEQUENA})
+        return sorted(linhas, key=lambda r: (r["custo_por_bom"] is None, r["custo_por_bom"] or 0, -r["julgados"]))
+
+    jul = [g for g in com if g["julgado"]]
+    bons = sum(1 for g in jul if g["bom"])
+    cred = sum(g["creditos"] for g in jul)
+    return {"copies": agrupar("copy", "copy não identificada"), "contas": agrupar("conta", "conta não registrada"),
+            "total": {"gerados": len(com), "julgados": len(jul), "bons": bons, "creditos": round(cred),
+                      "custo_por_bom": round(cred / bons) if bons else None}}
+
+
+def _valor_dimensao(g: dict, campo: str) -> str | None:
+    """O grupo de um vídeo numa dimensão da aba Geração (None = sem o dado, fica fora dessa dimensão)."""
+    if campo == "fiel":
+        return None if g.get("fiel") is None else ("Fiel" if g["fiel"] else "Normal")
+    if campo == "fidelidade":
+        notas = [n for v in (g.get("fidelidade") or {}).values() if (n := _real(v)) is not None] \
+            if isinstance(g.get("fidelidade"), dict) else []
+        if not notas:
+            return "sem nota" if g.get("fiel") else None
+        m = sum(notas) / len(notas)
+        return FAIXAS_FIDELIDADE[0] if m < 7 else FAIXAS_FIDELIDADE[1] if m < 9 else FAIXAS_FIDELIDADE[2]
+    if campo == "duracao":
+        if (d := _real(g.get("duracao_total"))) is None:
+            return None
+        return next((rot for lim, rot in FAIXAS_DURACAO if d <= lim), "mais de 60 s")
+    if campo == "velocidade":
+        if (v := _real(g.get("velocidade"))) is None:
+            return None
+        return f"{v:.1f}".replace(".", ",") + "×" if round(v, 1) == round(v, 2) else f"{v:.2f}".replace(".", ",") + "×"
+    v = g.get(campo)
+    return str(v).strip() or None if v is not None else None
+
+
+def _ordem_grupo(campo: str, valor: str) -> tuple:
+    if campo == "duracao":
+        rots = [r for _, r in FAIXAS_DURACAO] + ["mais de 60 s"]
+        return (rots.index(valor) if valor in rots else 99, valor)
+    if campo == "fidelidade":
+        return (FAIXAS_FIDELIDADE.index(valor) if valor in FAIXAS_FIDELIDADE else 99, valor)
+    if campo == "velocidade":
+        return (float(valor.rstrip("×").replace(",", ".")), valor)
+    return (0, valor)
+
+
+def ranking_geracao(ligados: list[dict]) -> dict:
+    """Desempenho por parâmetro da geração (geracao.json): para cada dimensão, os grupos com o n de vídeos julgados, a
+    mediana de views, os vídeos bons e o %. Serve para os testes metade a metade (ex.: velocidade 1,0 × 1,1); grupo com
+    menos de AMOSTRA_PEQUENA vídeos ganha o aviso de amostra pequena."""
+    jul = [g for g in ligados if g.get("geracao") and g["julgado"]]
+    dims = []
+    for campo, nome in DIMENSOES_GERACAO:
+        grupos: dict[str, list] = {}
+        for g in jul:
+            if (v := _valor_dimensao(g["geracao"], campo)) is not None:
+                grupos.setdefault(v, []).append(g)
+        if not grupos:
+            continue
+        linhas = []
+        for valor, lista in grupos.items():
+            bons = sum(1 for g in lista if g["bom"])
+            linhas.append({"valor": valor, "videos": len(lista), "mediana_views": round(median(g["views"] for g in lista)),
+                           "views_total": sum(g["views"] for g in lista), "bons": bons,
+                           "pct_bons": round(100 * bons / len(lista)), "pequena": len(lista) < AMOSTRA_PEQUENA})
+        linhas.sort(key=lambda r: (_ordem_grupo(campo, r["valor"]), -r["videos"]))
+        dims.append({"campo": campo, "nome": nome, "grupos": linhas, "comparavel": len(linhas) >= 2})
+    return {"videos": len(jul), "com_geracao": sum(1 for g in ligados if g.get("geracao")), "dimensoes": dims}
+
+
+def limitar(pcts: dict[str, float], teto: float = MIX_TETO, piso: float = MIX_PISO) -> dict[str, float]:
+    """Fatias (%) proporcionais presas entre o piso e o teto, redistribuindo o resto entre as soltas (como o limitar do
+    Zerum). Com poucas copies o teto sobe até 100/n, e com muitas o piso desce até 100/n, para a soma dar 100."""
+    n = len(pcts)
+    if not n:
+        return {}
+    teto, piso = max(teto, 100 / n), min(piso, 100 / n)
+    presas: dict[str, float] = {}
+    out: dict[str, float] = {}
+    for _ in range(n + 1):
+        soltas = [k for k in pcts if k not in presas]
+        if not soltas:
+            break
+        resto = 100 - sum(presas.values())
+        soma = sum(pcts[k] for k in soltas) or 1
+        for k in soltas:
+            out[k] = resto * pcts[k] / soma
+        mudou = False
+        for k in soltas:
+            if out[k] > teto:
+                presas[k], mudou = teto, True
+            elif out[k] < piso:
+                presas[k], mudou = piso, True
+        if not mudou:
+            break
+    return {k: presas.get(k, out.get(k, 0.0)) for k in pcts}
+
+
+def vagas_proximos_dias(idioma: str, dias: int = MIX_DIAS, agora: float | None = None) -> dict:
+    """Vagas de vídeo novo dos próximos dias, na mesma conta da Clonagem (vagas_avatares do painel): a partir do dia em
+    que um vídeo gerado agora seria postado (_dias_postagem), cada avatar na Página dele na Roleta, com a cota de
+    inéditos da Repostagem (ineditos_do_dia) ou a cota por avatar da fase; Página pausada ou sem conexão fica de fora.
+    Os vídeos que já estão na fila para esses dias contam como estoque no mix, não descontam aqui. Para os dias
+    seguintes vale o plano da Repostagem de agora (pode mudar com as coletas)."""
+    S = postagem.roleta_dados()
+    if not S:
+        return {"total": 0, "dias": [], "paginas": []}
+    lang = idiomas.norm(idioma)
+    rep = postagem._rep()
+    dia0 = postagem._dias_postagem(agora or time.time())[0]
+    casadas = roleta.casar_paginas(S, postagem.contas().get("paginas", []), idioma=lang)
+    out_dias, pids = [], set()
+    for d in range(max(1, int(dias))):
+        data = (dia0 + timedelta(days=d)).date().isoformat()
+        rep_feitas, total = set(), 0
+        for _n, rid in roleta.avatar_para_pagina(S, data, idioma=lang).items():
+            pr = (S.get("paginas") or {}).get(rid, {})
+            pag = postagem._pagina(casadas.get(rid, ""))
+            if not pag or pr.get("pausada"):
+                continue
+            if roleta.repostagem(pr):
+                if rid in rep_feitas:  # 1 avatar por Página: a cota é da Página
+                    continue
+                rep_feitas.add(rid)
+                try:
+                    v = rep.ineditos_do_dia(rid, data) if rep else 2
+                except Exception:
+                    v = 2
+            else:
+                v = postagem.COTA_FASE.get(pr.get("fase"), postagem.COTA_PADRAO)[0]
+            total += int(v)
+            if v:
+                pids.add(str(pag["id"]))
+        out_dias.append({"data": data, "vagas": total})
+    return {"total": sum(x["vagas"] for x in out_dias), "dias": out_dias, "paginas": sorted(pids)}
+
+
+def _fila_do_idioma(lang: str, inicio: float, agora: float) -> tuple[Counter, dict[str, set]]:
+    """(estoque por copy, copies que cada Página já tem na fila). Estoque = vídeo inédito pronto e ainda não postado
+    do idioma: na fila a partir do primeiro dia do mix, ou rascunho sem horário de até ESTOQUE_RASCUNHO_H (o mais velho
+    já não entra, porque o avatar mudou de Página)."""
+    estoque: Counter = Counter()
+    na_fila: dict[str, set] = {}
+    with postagem.lock:
+        itens = [dict(i) for i in postagem.fila.get("itens", [])]
+    for i in itens:
+        cp = _copy_de(i.get("nome"))
+        if not cp or i.get("repost_de") or i.get("origem") == "repostagem" or i.get("status") == "erro":
+            continue
+        for d in i.get("destinos") or []:
+            na_fila.setdefault(d, set()).add(cp)
+        if postagem._idioma(i.get("idioma")) != lang or i.get("status") == "postado" \
+                or any((r or {}).get("estado") == "ok" for r in (i.get("resultados") or {}).values()):
+            continue
+        if q := i.get("quando"):
+            if q >= inicio:
+                estoque[cp] += 1
+        elif (i.get("criado") or 0) >= agora - ESTOQUE_RASCUNHO_H * 3600:
+            estoque[cp] += 1
+    return estoque, na_fila
+
+
+def mix_producao(idioma: str, dias: int = MIX_DIAS, agora: int | None = None, vagas: dict | None = None,
+                 base: tuple | None = None) -> list[dict]:
+    """Quanto gerar de cada copy nos próximos dias (item 30). Média de views de cada copy nos vídeos inéditos dos
+    últimos MIX_JANELA_DIAS (só os com 24h+, para comparar na mesma idade), suavizada pela média de todas:
+    (Σviews + K·média) / (n + K), K = MIX_K. A fatia é proporcional à média suavizada, presa entre MIX_PISO e MIX_TETO
+    (limitar). Gerar = vagas de vídeo novo dos próximos dias × fatia − estoque pronto, e nunca mais que as Páginas com
+    vaga que ainda não têm a copy (a Página nunca repete copy, Repostagem.copia_ja_na_pagina). Copy fraca
+    (copias_fracas) e copy que todas as Páginas com vaga já postaram ficam de fora (fatia 0, com o motivo)."""
+    agora = int(agora or time.time())
+    lang = idiomas.norm(idioma)
+    posts, cfg, linhas = base or _linhas_do_idioma(lang, agora)
+    fracas = copias_fracas(linhas, cfg)
+    vagas = vagas if vagas is not None else vagas_proximos_dias(lang, dias, agora)
+    estoque, na_fila = _fila_do_idioma(lang, postagem._janela(postagem._dias_postagem(agora)[0])[0], agora)
+    desde = agora - MIX_JANELA_DIAS * 86400
+    stats: dict[str, list] = {}  # copy -> [vídeos com 24h+, views deles, vídeos na janela]
+    feitas: dict[str, set] = {d: set(s) for d, s in na_fila.items()}
+    for p in posts.values():
+        cp = p.get("formato") or ""
+        if not SO_COPIA_RE.match(cp):
+            continue
+        feitas.setdefault(p.get("dest"), set()).add(cp)
+        if (p.get("criado") or 0) < desde:
+            continue
+        s = stats.setdefault(cp, [0, 0, 0])
+        s[2] += 1
+        if agora - p["criado"] >= MADURO_H * 3600 and p.get("views") is not None:
+            s[0] += 1
+            s[1] += p["views"]
+    com_vaga = [f"fb:{pid}" for pid in vagas.get("paginas") or []]
+    total = int(vagas.get("total") or 0)
+    livres = {cp: sum(1 for d in com_vaga if cp not in feitas.get(d, set())) for cp in set(stats) | set(estoque)}
+    universo, fora = [], []
+    for cp in sorted(livres, key=_num_copia):
+        n, v, nj = stats.get(cp, [0, 0, 0])
+        linha = {"copy": cp, "fatia": 0.0, "gerar": 0, "estoque": estoque.get(cp, 0), "alvo": 0, "videos": nj,
+                 "maduros": n, "media_views": round(v / n) if n else None, "suavizada": None,
+                 "livres": livres[cp] if com_vaga else None, "fora": True}
+        if cp in fracas:
+            fora.append({**linha, "motivo": f"não funcionou ({fracas[cp]['videos']} vídeos e nenhum bom): fica de fora"})
+        elif com_vaga and not livres[cp]:
+            fora.append({**linha, "motivo": "todas as Páginas com vaga já postaram ou têm na fila (a Página nunca repete copy)"})
+        else:
+            universo.append(linha)
+    n_tot = sum(stats.get(r["copy"], [0, 0])[0] for r in universo)
+    v_tot = sum(stats.get(r["copy"], [0, 0])[1] for r in universo)
+    media = v_tot / n_tot if n_tot else 1
+    suav = {r["copy"]: (stats.get(r["copy"], [0, 0])[1] + MIX_K * media) / (stats.get(r["copy"], [0, 0])[0] + MIX_K)
+            for r in universo}
+    soma = sum(suav.values()) or 1
+    fatias = limitar({c: 100 * s / soma for c, s in suav.items()}, MIX_TETO, MIX_PISO)
+    for r in universo:
+        cp = r["copy"]
+        alvo = round(total * fatias[cp] / 100)
+        falta = max(0, alvo - r["estoque"])
+        gerar = min(falta, livres[cp]) if com_vaga else falta
+        base_txt = (f"{r['maduros']} vídeo(s) com 24h+ em {MIX_JANELA_DIAS} dias, média de {_num(r['media_views'])} views"
+                    if r["maduros"] else f"sem vídeo com 24h+ em {MIX_JANELA_DIAS} dias: vale a média de todas")
+        pct_txt = f"{round(fatias[cp], 1):g}".replace(".", ",")
+        motivo = (f"{base_txt} → {pct_txt}% de {total} vagas = {alvo}; {r['estoque']} pronto(s)"
+                  + (f"; só {livres[cp]} Página(s) com vaga ainda sem ela" if com_vaga and gerar < falta else ""))
+        r.update(fatia=round(fatias[cp], 1), alvo=alvo, gerar=gerar, suavizada=round(suav[cp]), fora=False, motivo=motivo)
+    universo.sort(key=lambda r: (-r["fatia"], -r["media_views"] if r["media_views"] else 0, -_num_copia(r["copy"])))
+    return universo + fora
+
+
+_cache_producao: dict = {}
+
+
+def vendas_do_idioma(lang: str) -> dict | None:
+    """Item 6 (27/11/2026): vendas da 001 por Página do Facebook (o ?pg= do link, campo s3, já casado com a Página do
+    Kakashi por vendas001) e por copy quando o ?pg= traz "-c<número>" (links da DM de reserva). None sem dados da 001.
+    Serve para o "campeão pelo dinheiro": a aba Produção mostra quem vende, ao lado de quem tem views."""
+    import vendas001  # import tardio: vendas001 importa o radar
+    dados = vendas001.estado.get("dados")
+    if not dados:
+        return None
+    an = vendas001.analisar_dados(dados)
+    por_pagina, por_copy = [], {}
+    for pg in an.get("por_pagina") or []:
+        kk = pg.get("kakashi") or {}
+        if kk and idiomas.norm(kk.get("idioma")) != lang:
+            continue
+        if not kk and lang != "en":  # sem casamento: fica só na lista do inglês, para não sumir
+            continue
+        per = pg.get("por_periodo") or {}
+        d30, tot = per.get("d30") or {}, per.get("total") or {}
+        por_pagina.append({"slug": pg.get("slug"), "nome": kk.get("nome") or pg.get("slug"), "casada": bool(kk),
+                           "vendas_30d": d30.get("vendas", 0), "comissao_30d": round(d30.get("comissao", 0.0), 2),
+                           "checkouts_30d": d30.get("checkout", 0), "vendas_total": tot.get("vendas", 0),
+                           "comissao_total": round(tot.get("comissao", 0.0), 2)})
+        if m := re.search(r"-c(\d+)$", str(pg.get("slug") or "")):
+            t = por_copy.setdefault(f"copy{m.group(1)}", {"copy": f"copy{m.group(1)}", "vendas_total": 0, "comissao_total": 0.0})
+            t["vendas_total"] += tot.get("vendas", 0)
+            t["comissao_total"] = round(t["comissao_total"] + tot.get("comissao", 0.0), 2)
+    if not por_pagina:
+        return None
+    por_pagina.sort(key=lambda r: (-r["comissao_total"], -r["checkouts_30d"]))
+    return {"desde": an.get("desde"), "por_pagina": por_pagina,
+            "por_copy": sorted(por_copy.values(), key=lambda r: -r["comissao_total"])}
+
+
+def producao(idioma: str | None, dias: int = MIX_DIAS) -> dict:
+    """Tudo da produção guiada por dados de um idioma, para a página da Roleta (/api/radar/producao): vagas e mix
+    (item 30), custo por vídeo bom (31) e ranking por parâmetro da geração (32). Sem output/clone, custo e geracao vêm
+    None (a página não mostra). Cache de PRODUCAO_CACHE_S."""
+    lang = idiomas.norm(idioma)
+    chave = (lang, dias, int(time.time()) // PRODUCAO_CACHE_S)
+    if chave in _cache_producao:
+        return _cache_producao[chave]
+    agora = int(time.time())
+    base = _linhas_do_idioma(lang, agora)
+    vagas = vagas_proximos_dias(lang, dias, agora)
+    res = {"ok": True, "idioma": lang, "dias": dias, "vagas": vagas, "custo": None, "geracao": None,
+           "mix": mix_producao(lang, dias, agora, vagas=vagas, base=base), "calculado_em": agora}
+    try:
+        if indice := indice_geracao():
+            ligados = ligar_geracao(indice, base[2], lang, base[1], agora)
+            res["custo"] = custo_por_bom(ligados)
+            res["geracao"] = ranking_geracao(ligados) if any(g.get("geracao") for g in ligados) else None
+            res["gerados"] = len(ligados)
+    except Exception as e:  # o mix continua valendo mesmo se a leitura da Clonagem falhar
+        res["erro_geracao"] = f"{type(e).__name__}: {e}"
+    try:  # 27/11/2026 (item 6): vendas por Página e por copy, quando houver CSV importado
+        res["vendas"] = vendas_do_idioma(lang)
+    except Exception as e:
+        res["vendas"], res["erro_vendas"] = None, f"{type(e).__name__}: {e}"
+    _cache_producao.clear()
+    _cache_producao[chave] = res
+    return res
+
+
 ACOES = {"config": _configurar, "testar": _testar, "coletar": _coletar_agora, "resumo": _resumo_agora,
          "relatorio": _relatorio_agora, "rotular": _rotular, "formato": _nomear_formato, "sugestao": _responder_sugestao, "analisar": _analisar_agora,
          "avatar": _corrigir_avatar, "avatar-fraco": _avatar_fraco, "auto-identificar": _auto_identificar_sem_registro,
@@ -2935,6 +3585,13 @@ def get(h, path: str) -> None:
         q = parse_qs(urlparse(h.path).query)
         lang = (q.get("idioma") or [""])[0].strip().lower()
         return h.send_json(publico(lang if lang in IDIOMAS else None))
+    if path == "/api/radar/producao":  # 27/11/2026: mix de produção, custo por vídeo bom e aba Geração (página da Roleta)
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(h.path).query)
+        try:
+            return h.send_json(producao((q.get("idioma") or [""])[0].strip().lower()))
+        except Exception as e:
+            return h.send_json({"ok": False, "msg": f"Não consegui calcular a produção: {type(e).__name__}: {e}"}, 500)
     if path == "/api/radar/relatorio.pdf":
         try:
             pdf = relatorio_pdf()
@@ -3227,6 +3884,34 @@ def _relatorio_do_dia() -> None:
         return
     estado["relatorio_dia"] = hoje
     _salvar()
+
+
+def _relatorio_nuvem_do_dia() -> bool:
+    """Only in the Nuvem (rodar_nuvem --radar, PC off; the workflow runs with TZ=America/Sao_Paulo): from
+    RELATORIO_NUVEM_HORA, when the PC has not sent today's report, the short version, once a day. It is marked in
+    relatorio_nuvem_dia, never in relatorio_dia, so the PC still sends the full one when it opens (14/11/2026: the
+    Nuvem's report took relatorio_dia and the full one never went). Returns True when it went out."""
+    agora, hora = datetime.now(), estado["config"]["relatorio_hora"]
+    hoje = agora.date().isoformat()
+    if hora is None or agora.hour < max(int(hora), RELATORIO_NUVEM_HORA):
+        return False
+    if estado.get("relatorio_dia") == hoje or estado.get("relatorio_nuvem_dia") == hoje:
+        return False
+    url = estado["config"]["webhook_relatorio"] or estado["config"]["webhook"]
+    partes = _partes(relatorio_nuvem_blocos(int(time.time()))) if url else []
+    if not partes:
+        return False
+    try:
+        for n, texto in enumerate(partes):
+            if n:
+                time.sleep(1.2)
+            enviar_discord(url, texto)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        estado["erro"] = f"O Discord nao recebeu o relatorio da Nuvem: {e}"
+        return False
+    estado["relatorio_nuvem_dia"] = hoje
+    _salvar()
+    return True
 
 
 def _laco() -> None:

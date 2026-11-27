@@ -68,6 +68,8 @@ def _tem_devidos_agora() -> bool:
     agora = time.time()
     with postagem.lock:
         caidas = set((postagem.fila.get("tokens_caidos") or {}).get("ids", []))
+        # 27/11/2026: Páginas sem acesso ou travadas por envios incertos não recebem nada hoje; não esperar por elas
+        caidas |= postagem._paginas_sem_envio() if hasattr(postagem, "_paginas_sem_envio") else set()
         for item in postagem.fila.get("itens", []):
             if item.get("status") not in ("agendado", "postando"):
                 continue
@@ -83,6 +85,7 @@ def _proximo_vencimento() -> float | None:
     tempos = []
     with postagem.lock:
         caidas = set((postagem.fila.get("tokens_caidos") or {}).get("ids", []))
+        caidas |= postagem._paginas_sem_envio() if hasattr(postagem, "_paginas_sem_envio") else set()
         for item in postagem.fila.get("itens", []):
             if item.get("status") != "agendado" or item.get("so_pc"):
                 continue  # so_pc: its MP4 is not here, the PC posts it; waiting for it would hold the Sentinel
@@ -287,18 +290,38 @@ def main() -> int:
 RADAR_MAX_INICIO_S = 25 * 60  # do not start a collection this late into a run
 
 
+def _relatorio_curto() -> bool:
+    """27/11/2026: at 9h, with the PC still off and today's report not sent, the short one marked "versão da Nuvem".
+    Its mark (relatorio_nuvem_dia) goes up to the Drive at once, so the next run, 30 min later, does not send it again
+    even if this step is cut during the collection."""
+    try:
+        if not radar._relatorio_nuvem_do_dia():
+            return False
+    except Exception as e:  # never takes the radar down
+        print(f"[Kakashi Nuvem] Erro no relatorio curto: {e}", flush=True)
+        return False
+    print("[Kakashi Nuvem] Relatorio da manha (versao curta da Nuvem) enviado.", flush=True)
+    _rclone_safe("copyto", str(postagem.DIR / "radar.json"), f"{GDRIVE_NUVEM}/radar.json", timeout=60, retries=2)
+    return True
+
+
 def _rodar_radar(inicio_exec: float) -> bool:
-    """Radar checks and collection if due. Returns True when a collection ran."""
+    """Radar checks and collection if due. Returns True when a collection ran or the short morning report went out,
+    so radar.json changed and the PC must import it."""
     if time.time() - inicio_exec > RADAR_MAX_INICIO_S:
         print("[Kakashi Nuvem] Radar adiado: pouco tempo restante nesta execucao.", flush=True)
         return False
+    curto = False
     try:
         radar.registrar()
         radar._avisar_tokens()
         radar._priorizar()
         radar._auto_fase2()
-        # 14/11/2026: o relatório da manhã fica só no PC. A Nuvem não tem repostagem.py nem spy.py, então o relatório
-        # dela saía sem os blocos da Repostagem e do Spy, e o PC importava relatorio_dia e não mandava o completo.
+        # 14/11/2026: o relatório da manhã completo fica só no PC. A Nuvem não tem repostagem.py nem spy.py, então o
+        # relatório dela saía sem os blocos da Repostagem e do Spy, e o PC importava relatorio_dia e não mandava o
+        # completo. 27/11/2026: às 9h, se o PC ainda não mandou, a Nuvem manda a versão curta, marcada em
+        # relatorio_nuvem_dia (nunca em relatorio_dia), e o PC manda o completo quando ligar.
+        curto = _relatorio_curto()
         radar._resumo_do_dia()
         if postagem.contas().get("paginas") and radar.coleta_devida(
             datetime.now(), radar.estado["ultima_tentativa"], radar.estado["config"]["horarios_coleta"]
@@ -311,7 +334,7 @@ def _rodar_radar(inicio_exec: float) -> bool:
             return True
     except Exception as e:
         print(f"[Kakashi Nuvem] Erro no Radar: {e}", flush=True)
-    return False
+    return curto
 
 
 def main_radar() -> int:

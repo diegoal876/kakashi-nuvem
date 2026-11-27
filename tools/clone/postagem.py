@@ -12,9 +12,12 @@ time comes, so the panel has to be open then.
 Files in output/postagem/: fila.json (queue + settings), contas.json (page tokens; never sent to the page),
 videos/ (the queue's own copies), entrada/ (watched folder), _lixeira/ (removed items).
 """
+import copy
 import hashlib
+import http.client
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -26,6 +29,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
+from statistics import median
 from urllib.parse import unquote, urlencode
 
 import idiomas
@@ -59,10 +63,16 @@ class Recusa(ValueError):
     """A request the user has to fix (shown as is)."""
 
 
+class Confirmar(Recusa):
+    """27/11/2026: a manual action that breaks a rule the user may still overrule (the same MP4 on another Page, a second
+    copy on the Page that day): the page asks and sends it again with "confirmar": true."""
+
+
 class GraphError(RuntimeError):
-    def __init__(self, msg: str, code=None):
+    def __init__(self, msg: str, code=None, subcode=None):
         super().__init__(msg)
         self.code = code
+        self.subcode = subcode
 
     @property
     def bloqueio(self) -> bool:
@@ -96,13 +106,42 @@ fila["config"].setdefault("destinos_padrao", [])
 fila["config"].setdefault("pasta_drive", os.environ.get("POSTAGEM_DRIVE", r"G:\Meu Drive\Postagens"))
 fila["config"].setdefault("drive_ig", False)
 fila.setdefault("drive_vistos", {})  # path inside the Drive folder -> [size, mtime] already copied
-fila["config"].setdefault("horarios_padrao", ["00:00", "03:00", "06:00"])  # posting times of every Page...
+fila["config"].setdefault("horarios_padrao", ["11:00", "14:00", "17:00"])  # posting times of every Page...
+if not fila["config"].get("dia_11h"):  # 19/11/2026: the day starts at 11h, so the old 0h/3h/6h start there (once)
+    if fila["config"]["horarios_padrao"] == ["00:00", "03:00", "06:00"]:
+        fila["config"]["horarios_padrao"] = ["11:00", "14:00", "17:00"]
+    fila["config"]["dia_11h"] = True
 fila["config"].setdefault("horarios_paginas", {})  # ...unless it has its own: page id -> times
 fila["config"].setdefault("rodizio", [])  # page ids the _Rodízio folder shares its videos among
 fila["config"].setdefault("avatar_paginas", None)  # avatar number -> page id; None until learned from the history
 fila["config"].setdefault("rodizio_cont", {})  # page id -> videos it got from the rotation (breaks ties)
 fila["config"].setdefault("limpar_dias", 3)  # posted videos leave the list and this PC after these days
 fila["config"].setdefault("sem_agendamento_meta", [])  # page ids where Meta holds SCHEDULED Reels: sent as PUBLISHED at their time
+# 27/11/2026: publishing protections from the Zerum comparison (docs/analises/zerum-x-kakashi-publicacao.md). Every rule
+# has its key here and is switched off with False / 0 / "" / an empty list, without touching the code.
+_cfg0 = fila["config"]
+_cfg0.setdefault("envio_incerto", True)        # item 1: a send cut after it went out is "incerto", never sent again blind
+_cfg0.setdefault("incertos_travam", 3)         # ...and this many in one Roleta day stop the Page until the next (0 = off)
+_cfg0.setdefault("perfis_bloqueados", {})      # profile id -> {desde, msg, nome}: Meta blocked that profile's app (code 200)
+_cfg0.setdefault("sem_acesso", {})             # page id -> {desde, motivo, nome}: no usable profile reaches the Page
+_cfg0.setdefault("cascata_atraso", True)       # item 19: a video moved to now + 21 min pushes the Page's next ones too
+_cfg0.setdefault("rampa_pagina_nova", True)    # item 2: a new Page posts rampa[0] videos on its first day, rampa[1] on the
+_cfg0.setdefault("rampa", [1, 2])              # second, then its normal quota...
+_cfg0.setdefault("rampa_formatura_views", 1000)  # ...unless one of its new videos already made this many views
+_cfg0.setdefault("sem_rampa", [])              # page ids the ramp never applies to
+_cfg0.setdefault("md5_entre_paginas", "bloquear")  # item 3: the same MP4 on another Page: "bloquear", "avisar" or ""
+_cfg0.setdefault("pagina_morta", {"posts": 14, "mediana": 100})  # item 4: no new videos for a Page this dead ({} = off)
+_cfg0.setdefault("uma_copy_por_dia", True)     # item 13: a Phase Page never gets a second copy in a Roleta day
+_cfg0.setdefault("variacao_min", 35)           # item 16: +-minutes drawn once per video over its automatic time (0 = off)
+_cfg0.setdefault("horario_aprendido", {"ativo": True, "min_posts": 30})  # item 15: times learned from the radar
+_cfg0.setdefault("vaga_vazia_rascunho", True)  # item 5: an empty new-video slot of tomorrow takes a ready draft
+_cfg0.setdefault("vaga_vazia_antecedencia_h", 12)  # ...once the slot is this close (the day's own video is not coming)
+_cfg0.setdefault("ensaio_diario", True)        # item 11: at noon, what "Agendar sugeridos" would schedule tomorrow
+_cfg0.setdefault("dm_conferida", {})           # item 7: page id -> "YYYY-MM-DD" the DM automation was checked by hand
+_cfg0.setdefault("exigir_dm", False)           # ...and with this on, a Page without it gets no new videos
+fila.setdefault("incertos_dia", {})    # page id -> {"dia": Roleta day, "n": uncertain sends that day} (the radar reads it)
+fila.setdefault("paginas_mortas", {})  # page id -> {"desde", "posts", "mediana"} (item 4)
+fila.setdefault("md5_paginas", {})     # md5 of a posted MP4 -> {page id: when}: outlives the cleaning of posted items
 
 
 def _salvar() -> None:
@@ -155,12 +194,31 @@ def _http(method: str, url: str, data=None, headers=None, timeout=120) -> dict:
             raise GraphError("token invalido, incompleto ou vencido: gere outro no Graph API Explorer e conecte "
                              "de novo (1. Contas)", 190) from None
         msg = err.get("error_user_msg") or err.get("message") or body[:300]
-        raise GraphError(f"{msg} (codigo {err.get('code')})", err.get("code")) from None
+        raise GraphError(f"{msg} (codigo {err.get('code')})", err.get("code"), err.get("error_subcode")) from None
     except (urllib.error.URLError, TimeoutError) as e:
-        # no network at all (DNS, refused): nothing reached Meta, so it can simply be tried again; a timeout may
-        # have delivered the video already, so that one stays an error for the user to look at
+        # URLError: the connection failed while it was being made or the request was still going out (DNS, refused,
+        # reset while sending), so Meta never got a whole request: code "rede", safe to try again. A timeout (code None)
+        # may come after Meta already did it. 27/11/2026: this note used to say such a timeout "stays an error for the
+        # user to look at", but the worker retried it by itself 3 times (a possible double post). Now, on the call that
+        # publishes, a timeout or a connection cut after the request went out is "incerto" (_publicar) and is never
+        # sent again blind (_postar_devidos, _resolver_incertos).
         rede = isinstance(e, urllib.error.URLError) and not isinstance(e.reason, TimeoutError)
         raise GraphError(f"sem conexao com a Meta: {getattr(e, 'reason', e)}", "rede" if rede else None) from None
+
+
+def _publicar(fn, *args, **kwargs):
+    """27/11/2026 (item 1): the one call that makes the post exist (the Reels "finish", the one-shot video upload,
+    Instagram's media_publish). Cut after it went out (a timeout waiting for the answer, "Remote end closed connection
+    without response", a reset in the middle of the answer), Meta may have posted it: GraphError "incerto". A cut
+    while the request was still going out stays "rede" (nothing reached Meta)."""
+    try:
+        return fn(*args, **kwargs)
+    except GraphError as e:
+        if e.code is None and str(e).startswith("sem conexao com a Meta"):
+            raise GraphError(f"{e} (a resposta da Meta nao chegou)", "incerto") from None
+        raise
+    except (OSError, http.client.HTTPException, ValueError) as e:  # RemoteDisconnected is an OSError too
+        raise GraphError(f"a conexao caiu depois do envio: {e}", "incerto") from None
 
 
 def graph(method: str, path: str, token: str, **params) -> dict:
@@ -200,7 +258,11 @@ def fb_reels(pagina: dict, path: Path, legenda: str, quando=None) -> dict:
     fim = {"upload_phase": "finish", "video_id": vid, "description": legenda}
     fim.update({"video_state": "SCHEDULED", "scheduled_publish_time": int(quando)} if quando
                else {"video_state": "PUBLISHED"})
-    r = graph("POST", f"{pid}/video_reels", tok, **fim)
+    try:  # start and upload alone publish nothing; the finish does
+        r = _publicar(graph, "POST", f"{pid}/video_reels", tok, **fim)
+    except GraphError as e:
+        e.video_id = vid  # recorded with an uncertain send, for whoever checks it at Meta
+        raise
     if not r.get("success"):
         raise GraphError(f"a Meta nao confirmou a publicacao: {r}")
     return {"id": vid, "tipo": "reels", "link": f"https://www.facebook.com/reel/{vid}"}
@@ -218,9 +280,9 @@ def fb_video(pagina: dict, path: Path, legenda: str, quando=None) -> dict:
     depois = f"\r\n--{sep}--\r\n".encode()
     antes = antes.encode()
     size = len(antes) + path.stat().st_size + len(depois)
-    r = _http("POST", f"{GRAPH_VIDEO}/{VERSAO}/{pagina['id']}/videos", _pedacos(path, antes, depois),
-              {"Authorization": f"OAuth {pagina['token']}", "Content-Type": f"multipart/form-data; boundary={sep}",
-               "Content-Length": str(size)}, timeout=1800)
+    r = _publicar(_http, "POST", f"{GRAPH_VIDEO}/{VERSAO}/{pagina['id']}/videos", _pedacos(path, antes, depois),
+                  {"Authorization": f"OAuth {pagina['token']}", "Content-Type": f"multipart/form-data; boundary={sep}",
+                   "Content-Length": str(size)}, timeout=1800)
     return {"id": r["id"], "tipo": "video", "link": f"https://www.facebook.com/watch/?v={r['id']}"}
 
 
@@ -241,7 +303,7 @@ def ig_reels(pagina: dict, path: Path, legenda: str) -> dict:
         time.sleep(IG_ESPERA_S)
     else:
         raise GraphError("o Instagram demorou demais para processar o video")
-    mid = graph("POST", f"{ig}/media_publish", tok, creation_id=cid)["id"]
+    mid = _publicar(graph, "POST", f"{ig}/media_publish", tok, creation_id=cid)["id"]
     try:
         link = graph("GET", mid, tok, fields="permalink").get("permalink", "")
     except GraphError:
@@ -413,12 +475,78 @@ def _roleta_entrar(paginas: list[dict], antes: set[str]) -> list[str]:
             S["paginas"][f"fb{p['id']}"] = {
                 "nome": p["nome"], "idioma": _idioma(p.get("idioma")), "fase": 1, "ordem": ordem,
                 "criadaEm": datetime.now().date().isoformat(),
+                # 27/11/2026: its first posting day (the next Roleta day that has not started), for the ramp (_rampa)
+                "primeiroDia": (dia_da_roleta() + timedelta(days=1)).date().isoformat(),
                 "formatoFixo": "", "avatarOficial": None, "formatoViral": "", "novoViral": "", "historico": []}
             entram.append(p["nome"])
         if entram:
             S["alterada_em"] = int(time.time())
             _write(ROLETA_FILE, S)
     return entram
+
+
+PERFIL_BLOQUEADO_SUB = 5258005  # Meta's subcode for "API access blocked" on one profile's app
+
+
+def _app_bloqueado(e: Exception) -> bool:
+    """Meta blocked the app of one profile (code 200, subcode 5258005 or "API access blocked")."""
+    return isinstance(e, GraphError) and e.code == 200 and (
+        e.subcode == PERFIL_BLOQUEADO_SUB or "API access blocked" in str(e))
+
+
+def _perfis_bloqueados_agora(bloqueados: dict[str, tuple[dict, GraphError]], lidos: set[str]) -> None:
+    """27/11/2026 (onda 0): since 26/11 every hourly refresh logged "API access blocked (codigo 200)" for the three
+    profiles. A profile whose app Meta blocked is recorded in perfis_bloqueados (logged and sent to Discord at most once a
+    day); one that answers again leaves it. This never calls _bloquear: the other profiles' apps go on posting."""
+    hoje, novos = datetime.now().date().isoformat(), []
+    with lock:
+        reg = fila["config"].setdefault("perfis_bloqueados", {})
+        for pf_id in lidos:
+            reg.pop(pf_id, None)
+        for pf_id, (pf, e) in bloqueados.items():
+            atual = reg.get(pf_id) or {"desde": int(time.time())}
+            atual.update(msg=str(e)[:300], nome=pf.get("rotulo") or pf.get("nome") or pf_id)
+            if atual.get("avisado") != hoje:
+                atual["avisado"] = hoje
+                novos.append(atual["nome"])
+            reg[pf_id] = atual
+        _salvar()
+    if novos:
+        _log(f"Meta: app bloqueado no(s) perfil(is) {', '.join(novos)} (API access blocked, codigo 200). As Paginas so "
+             "desse(s) perfil(is) ficam sem acesso; os outros perfis seguem postando. Aviso 1 vez por dia.")
+        _alerta_discord(f"perfis_bloqueados:{hoje}", f"⛔ **Meta bloqueou o app do(s) perfil(is) {', '.join(novos)}** "
+                        "(API access blocked, código 200). As Páginas só desse perfil ficam sem acesso até liberar.")
+
+
+def _marcar_sem_acesso(paginas: list[tuple[str, str, str]]) -> None:
+    """27/11/2026 (item 12): Pages no usable profile reaches any more ([(id, name, why)]) get the "sem acesso" mark (and
+    one Discord alert when they get it). Their posts become "nao_conferivel" (_conferir_meta) and leave with the cleaning;
+    nothing is sent to them until access comes back."""
+    novas = []
+    with lock:
+        reg = fila["config"].setdefault("sem_acesso", {})
+        for pid, nome, motivo in paginas:
+            if pid not in reg:
+                reg[pid] = {"desde": int(time.time()), "motivo": motivo, "nome": nome}
+                novas.append(f"{nome} ({motivo})")
+            elif reg[pid].get("motivo") != motivo:
+                reg[pid]["motivo"] = motivo
+        if paginas:
+            _salvar()
+    if novas:
+        _log(f"Sem acesso: {'; '.join(novas)}. Os posts dela(s) ficam como nao conferiveis e nada mais e enviado.")
+        _alerta_discord(f"sem_acesso:{','.join(sorted(p for p, _, _ in paginas))}",
+                        f"🔒 **Página(s) sem acesso no Kakashi:** {'; '.join(novas)[:1500]}.")
+
+
+def _liberar_acesso(pids) -> None:
+    with lock:
+        reg = fila["config"].setdefault("sem_acesso", {})
+        voltaram = [reg.pop(pid)["nome"] for pid in list(pids) if pid in reg]
+        if voltaram:
+            _salvar()
+    if voltaram:
+        _log(f"Acesso de volta: {', '.join(voltaram)}.")
 
 
 def atualizar_paginas(_body: dict | None = None) -> str:
@@ -437,6 +565,7 @@ def atualizar_paginas(_body: dict | None = None) -> str:
     por_id: dict[str, dict] = {}
     erros_pf = []
     perfis_lidos = set()
+    bloqueados: dict[str, tuple[dict, GraphError]] = {}
     for pf in ativos:
         try:
             lote = _buscar_paginas(pf["token_usuario"])
@@ -447,8 +576,21 @@ def atualizar_paginas(_body: dict | None = None) -> str:
                                                   idioma=pf.get("idioma") or "en")
         except (GraphError, Recusa) as e:
             erros_pf.append(f"{pf.get('rotulo') or pf.get('nome') or 'Perfil'}: {e}")
+            if _app_bloqueado(e):
+                bloqueados[pf.get("id") or ""] = (pf, e)
+    lidas = set(por_id)  # Pages a profile that answered sees now
+    _perfis_bloqueados_agora(bloqueados, perfis_lidos)
+
+    def do_perfil(p: dict, pf_id: str) -> bool:  # a Page saved before profiles existed belongs to the only one
+        return (p.get("perfil_id") or "") == pf_id or (len(perfis) == 1 and not p.get("perfil_id"))
+    presas = [(pid, p["nome"], f"perfil {pf.get('rotulo') or pf.get('nome') or pf_id} com o app bloqueado pela Meta")
+              for pid, p in antes.items() if pid not in lidas
+              for pf_id, (pf, _e) in bloqueados.items() if do_perfil(p, pf_id)]
     if not por_id and erros_pf:
-        raise Recusa(f"A Meta nao deixou atualizar: {'; '.join(erros_pf)}")
+        _marcar_sem_acesso(presas)
+        recusa = Recusa(f"A Meta nao deixou atualizar: {'; '.join(erros_pf)}")
+        recusa.so_bloqueio = len(bloqueados) == len(erros_pf)  # already logged once a day by _perfis_bloqueados_agora
+        raise recusa
     if len(perfis) > 1:
         for pid, p in antes.items():
             if pid not in por_id and (p.get("perfil_id") or "") not in perfis_lidos:
@@ -459,6 +601,9 @@ def atualizar_paginas(_body: dict | None = None) -> str:
     na_roleta = _roleta_entrar(paginas, set(antes))
     _registrar_novas_sem_sched(novos_ids)
     sairam = [p["nome"] for pid, p in antes.items() if pid not in por_id]
+    _liberar_acesso(lidas)
+    _marcar_sem_acesso(presas + [(pid, p["nome"], "sumiu da conta: nenhum perfil conectado ve a Pagina")
+                                 for pid, p in antes.items() if pid not in por_id])
     ig_novos = [p["nome"] for p in paginas if p["ig_id"] and p["id"] in antes and not antes[p["id"]].get("ig_id")]
     c.update(paginas=paginas, perfis=perfis, atualizado_em=int(time.time()))
     _write(CONTAS_FILE, c)
@@ -472,6 +617,20 @@ def atualizar_paginas(_body: dict | None = None) -> str:
         ([f"sairam (sem acesso): {', '.join(sairam)}"] if sairam else []) + \
         ([f"aviso: {'; '.join(erros_pf)}"] if erros_pf else [])
     return ". ".join(partes) + "." if partes else f"Nada novo: as mesmas {len(paginas)} Paginas."
+
+
+SEM_VALIDADE_S = 20 * 365 * 86400  # a token that never expires still needs a date for the screens
+
+
+def _token_sem_validade(token: str) -> bool:
+    """A business portfolio System User token generated with expiry "Never" reports expires_at 0 in debug_token.
+    That token is used as it comes: the fb_exchange_token swap is for personal tokens and, in English,
+    would fall back to the old app of the disabled profile."""
+    try:
+        d = (graph("GET", "debug_token", token, input_token=token) or {}).get("data") or {}
+    except GraphError:
+        return False
+    return bool(d.get("is_valid")) and int(d.get("expires_at") or 0) == 0
 
 
 def conectar(body: dict) -> str:
@@ -494,9 +653,18 @@ def conectar(body: dict) -> str:
     secret = secret_in or (pf_ref.get("app_secret", "") if pf_ref and (not app_id_in or app_id_in == pf_ref.get("app_id")) else "") or (
         atual.get("app_secret", "") if app_id == atual.get("app_id", "") else "")
     longo, vence = False, int(time.time()) + 3600
-    if app_id and secret:
-        r = _http("GET", f"{GRAPH}/{VERSAO}/oauth/access_token?" + urlencode(
-            {"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret, "fb_exchange_token": token}))
+    if _token_sem_validade(token):  # System User of a business portfolio: never expires, no swap
+        longo, vence = True, int(time.time()) + SEM_VALIDADE_S
+        app_id, secret = app_id_in, secret_in  # only what was typed: the saved app has nothing to do with it
+    elif app_id and secret:
+        try:
+            r = _http("GET", f"{GRAPH}/{VERSAO}/oauth/access_token?" + urlencode(
+                {"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret, "fb_exchange_token": token}))
+        except GraphError as e:
+            if app_id_in:
+                raise
+            raise Recusa(f"O App ID salvo ({app_id}) nao aceitou este token: {e}. Preencha App ID e App Secret "
+                         "do app deste perfil.") from None
         token, longo = r["access_token"], True
         vence = int(time.time()) + int(r.get("expires_in") or 60 * 86400)  # long-lived user tokens last ~60 days
     lote = _buscar_paginas(token)
@@ -561,6 +729,9 @@ def conectar(body: dict) -> str:
     with lock:  # Meta answered, so whatever block there was is over
         if [fila.pop(k, None) for k in ("bloqueio", "tokens_caidos")] != [None, None]:
             _salvar()
+        if fila["config"].setdefault("perfis_bloqueados", {}).pop(me_id, None):
+            _salvar()
+    _liberar_acesso(p["id"] for p in lote)
     n_ig = sum(1 for p in paginas if p["ig_id"])
     try:
         novas = criar_pastas_drive()
@@ -936,7 +1107,18 @@ def _slug(text: str) -> str:
 
 
 def adicionar(src: Path, origem: str, nome: str, mover=False, destinos=None, legenda="", quando=None, idioma: str | None = None) -> dict:
-    """Copy (or move) a video into the queue as a draft; checking and converting run in the background."""
+    """Copy (or move) a video into the queue as a draft; checking and converting run in the background.
+    27/11/2026 (item 3): a caller that already names the Pages (the radar's Escala Cruzada) is refused when the same
+    file already is, or was, on another Page; the Drive (a Page's folder) and the Repostagem (its own Page) are checked
+    later, in _preparar, and kept from scheduling (_agendar)."""
+    md5 = None
+    if destinos and origem not in ("drive", "repostagem"):
+        md5 = _md5_arquivo(src)
+        with lock:
+            outras = _md5_conflito({"md5": md5}, {str(d).partition(":")[2] for d in destinos})
+        if outras and fila["config"].get("md5_entre_paginas") == "bloquear":
+            raise Recusa(f"O mesmo MP4 ja esta (ou ja foi) em {_nomes_paginas(outras)}: a Meta trata como conteudo "
+                         "repetido. Precisa de um video regerado.")
     VIDEOS.mkdir(parents=True, exist_ok=True)
     with lock:
         seq = fila["seq"] = fila["seq"] + 1
@@ -949,6 +1131,8 @@ def adicionar(src: Path, origem: str, nome: str, mover=False, destinos=None, leg
             "destinos": dest_list, "quando": quando,  # no Page until the user picks one (or its Drive folder says)
             "status": "preparando", "andamento": "Conferindo o video...", "resultados": {}, "info": {},
             "avisos": [], "erro": "", "criado": int(time.time())}
+    if md5:
+        item["md5"] = md5
     with lock:
         fila["itens"].append(item)
         _salvar()
@@ -979,12 +1163,16 @@ def _preparar(iid: int) -> None:
             erro = "Nao consegui converter para MP4: " + (res.stderr.strip().splitlines() or ["ffmpeg falhou"])[-1][:200]
     if not info["w"]:
         erro = "Nao consegui ler este video (arquivo corrompido ou formato estranho)."
+    md5 = None if erro else _md5_arquivo(path)  # 27/11/2026 (item 3): the file that is uploaded
     with lock:
         item = _item(iid)
         if not item:
             return
         item.update(arquivo=path.name, info=info, avisos=avisos(info) + aviso_nome(item), andamento="", erro=erro,
                     status="erro" if erro else "rascunho")
+        if md5:
+            item["md5"] = md5
+            _md5_depois_de_preparar(item)
         _salvar()
 
 
@@ -1148,16 +1336,21 @@ def criar_pastas_drive() -> int | None:
 
 
 def _horarios(pid: str) -> list[tuple[int, int]]:
+    """The Page's posting times in the order of a Roleta day: from FIM_DO_DIA_H on, then the ones of the next morning."""
     cfg = fila["config"]
-    lista = cfg["horarios_paginas"].get(pid) or cfg["horarios_padrao"]
-    return sorted(tuple(map(int, h.split(":"))) for h in lista)
+    # 27/11/2026 (item 15): the Page's own times win; else the ones learned from its radar (_horario_aprendido); else
+    # the default
+    lista = cfg["horarios_paginas"].get(pid) or _horario_aprendido(pid) or cfg["horarios_padrao"]
+    return sorted((tuple(map(int, h.split(":"))) for h in lista), key=lambda hm: (hm[0] < FIM_DO_DIA_H, hm))
 
 
 def _horario(pid: str, dia: datetime, h: int, m: int = 0) -> int:
-    """A Page's posting time on a day, a few broken minutes past it (h:02, h:17...): the Pages do not all post on
-    the hour. The same Page, day and time always get the same minutes, so a taken slot is recognized as taken."""
+    """A Page's posting time on a Roleta day, a few broken minutes past it (h:02, h:17...): the Pages do not all post
+    on the hour. The same Page, day and time always get the same minutes, so a taken slot is recognized as taken.
+    A time before FIM_DO_DIA_H (02:00, say) is the next morning's: the Roleta day runs from 11h to 11h."""
     quebra = int(hashlib.md5(f"{pid}|{dia:%Y-%m-%d}|{h}:{m}".encode()).hexdigest(), 16) % 27 + 2  # 2-28 min
-    return int(dia.replace(hour=h, minute=m).timestamp()) + quebra * 60
+    base = dia + timedelta(days=1) if h < FIM_DO_DIA_H else dia
+    return int(base.replace(hour=h, minute=m).timestamp()) + quebra * 60
 
 
 def _livre_no_dia(pid: str, dia: datetime, agora: float) -> int | None:
@@ -1240,36 +1433,47 @@ def roleta_gravar(body: dict) -> dict:
     return {"versao": versao}
 
 
-FIM_DO_DIA_H = 0  # Roleta day aligns with calendar day starting at 00:00
+# 19/11/2026 (the user's rule): the Roleta day turns at 11h, and posting starts then. A post from 11h of the 19th to
+# 10h59 of the 20th is the 19th's, on the Pages of the 19th's Roleta. Automatic times run from 11h until HORA_LIMITE_H
+# of the next morning (6h); 6h-11h is left empty. Before, from 16/11, the day was the calendar day and the times went
+# from 0h to 10h.
+FIM_DO_DIA_H = 11
 INTERVALO_PAGINA_S = 3 * 3600  # between two posts of the same Page
-HORA_LIMITE_H = 10  # 16/11/2026: every automatic time of a day is at most 10:00 in the morning (the user's rule)
+HORA_LIMITE_H = 6  # the latest automatic time of a Roleta day: 6h of the next morning
 
 
 def _limite(dia: datetime) -> float:
-    """The latest automatic posting time of a Roleta day: HORA_LIMITE_H that morning."""
-    return dia.replace(hour=HORA_LIMITE_H, minute=0, second=0, microsecond=0).timestamp()
+    """The latest automatic posting time of a Roleta day: HORA_LIMITE_H of the next morning (of the same day if it
+    were after FIM_DO_DIA_H)."""
+    base = dia + timedelta(days=1) if HORA_LIMITE_H < FIM_DO_DIA_H else dia
+    return base.replace(hour=HORA_LIMITE_H, minute=0, second=0, microsecond=0).timestamp()
+
+
+def dia_da_roleta(t: float | None = None) -> datetime:
+    """The Roleta day a moment belongs to (midnight of its date): the day turns at FIM_DO_DIA_H, not at midnight, so
+    02h of the 20th is still the 19th."""
+    return datetime.fromtimestamp((t or time.time()) - FIM_DO_DIA_H * 3600).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _dias_postagem(agora: float | None = None) -> list[datetime]:
-    """The one day new videos are placed on: today while there is still time before HORA_LIMITE_H, else tomorrow.
+    """The one day new videos are placed on: the next Roleta day that has not started yet. 19/11/2026: the day runs from
+    11h to 11h, so tomorrow's videos (the Roleta of the next day locks at noon and the Clonagem and the employee make
+    them in the afternoon) arrive while today's posting is going on; they go to tomorrow, as a video arriving after 10h
+    did when the day ran from 0h to 10h. A video arriving before 11h goes to the day that starts at 11h.
     16/11/2026: a video never goes further than that. Before, a video whose avatar's Page was full went to the first
     day ahead where the avatar had another Page (up to 29 days), took the copy number there and pushed that Page's own
     video further still (23 videos spread from 17/11 to 02/12). A video that does not fit stays a draft without a Page."""
-    agora = agora or time.time()
-    hoje = datetime.fromtimestamp(agora).replace(hour=0, minute=0, second=0, microsecond=0)
-    return [hoje] if agora + 15 * 60 < _limite(hoje) else [hoje + timedelta(days=1)]
+    return [dia_da_roleta(agora or time.time()) + timedelta(days=1)]
 
 
 def _janela(dia: datetime) -> tuple[float, float]:
-    """A Roleta day as posting time: from FIM_DO_DIA_H that morning until FIM_DO_DIA_H the next morning."""
+    """A Roleta day as posting time: from FIM_DO_DIA_H of its date until FIM_DO_DIA_H of the next one."""
     return dia.replace(hour=FIM_DO_DIA_H).timestamp(), (dia + timedelta(days=1)).replace(hour=FIM_DO_DIA_H).timestamp()
 
 
 def _mesmo_dia_roleta(a: float, b: float) -> bool:
-    """Both times in the same Roleta day (a post until FIM_DO_DIA_H belongs to the day before)."""
-    dia = lambda t: time.strftime("%Y-%m-%d", time.localtime(t - FIM_DO_DIA_H * 3600))
-    cal = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))
-    return dia(a) == dia(b) or cal(a) == cal(b)
+    """Both times in the same Roleta day (a post before FIM_DO_DIA_H belongs to the day before)."""
+    return dia_da_roleta(a) == dia_da_roleta(b)
 
 
 def _da_pagina(pid: str, de: float, ate: float) -> list[dict]:
@@ -1279,12 +1483,13 @@ def _da_pagina(pid: str, de: float, ate: float) -> list[dict]:
 
 def _vaga_no_dia(pid: str, dia: datetime, agora: float) -> int | None:
     """The Page's earliest time in that Roleta day at least INTERVALO_PAGINA_S away from its other posts: from its
-    first posting time (with broken minutes), or 15 min from now on the current day, until HORA_LIMITE_H (10:00)."""
+    first posting time (with broken minutes), or 15 min from now on the current day, until HORA_LIMITE_H (6h of the
+    next morning)."""
     de, ate = _janela(dia)
     lim = min(ate, _limite(dia))
     h, m = _horarios(pid)[0]
     # on the current day: 15 min from now plus the Page's own broken minutes, so the Pages do not all start together
-    quebra = _horario(pid, dia, 0) - dia.timestamp()
+    quebra = _horario(pid, dia, FIM_DO_DIA_H) - de
     ini = -(-int(max(_horario(pid, dia, h, m), agora + 15 * 60 + quebra)) // 60) * 60  # a whole minute
     if time.localtime(ini).tm_min == 0:
         ini += 2 * 60  # never on the hour
@@ -1292,8 +1497,14 @@ def _vaga_no_dia(pid: str, dia: datetime, agora: float) -> int | None:
         r["em"] for i in fila["itens"] for d, r in i.get("resultados", {}).items()
         if d.partition(":")[2] == pid and r.get("estado") == "ok" and de - INTERVALO_PAGINA_S <= r.get("em", 0) < ate + INTERVALO_PAGINA_S
     ]
+    livre = lambda t: ini <= t <= lim and all(abs(t - o) >= INTERVALO_PAGINA_S for o in perto)
+    if _fonte_horarios(pid) == "aprendido":
+        # 27/11/2026 (item 15): a Page on learned times takes the first of its own times that is free; the default
+        # Pages keep the earliest time 3h from the others, as before
+        if t := next((t for h2, m2 in _horarios(pid) if livre(t := _horario(pid, dia, h2, m2))), None):
+            return t
     for t in sorted({int(ini), *(int(o + INTERVALO_PAGINA_S) for o in perto)}):
-        if ini <= t <= lim and all(abs(t - o) >= INTERVALO_PAGINA_S for o in perto):
+        if livre(t):
             return t
     return None
 
@@ -1305,8 +1516,13 @@ COTA_PADRAO = (1, roleta.AVATARES_POR_PAGINA)
 
 
 def _no_dia(pid: str, dia: datetime) -> list[dict]:
-    """The Page's videos in that Roleta day; one that failed did not go out, so it holds no place."""
-    return [i for i in _da_pagina(pid, *_janela(dia)) if i["status"] != "erro"]
+    """The Page's videos in that Roleta day; one that failed did not go out, so it holds no place. 27/11/2026: an
+    uncertain send ("incerto", Meta may have posted it) does hold its place."""
+    return [i for i in _da_pagina(pid, *_janela(dia)) if i["status"] != "erro" or _tem_incerto(i)]
+
+
+def _tem_incerto(item: dict) -> bool:
+    return any(r.get("estado") == "incerto" for r in item.get("resultados", {}).values())
 
 
 VAGAS_REPOSTAGEM = 3  # a Repostagem Page posts 3 a day: new copies + reposts of its own MP4s
@@ -1318,8 +1534,9 @@ def _rep():
 
 
 def _cabe_repostagem(rid: str, pid: str, dia: datetime, n: str | None, nome: str | None) -> bool:
-    """Repostagem (13/11/2026): only the day's avatar, as many new copies as the day has (2 without a champion, 1
-    with one, 3 with nothing to repost), never a copy the Page already posted, and room left for the reposts."""
+    """Repostagem (13/11/2026): only the day's avatar, as many new copies as the day has (repostagem.ineditos_do_dia:
+    1 with a champion, 2 without one, with or without an outlier to repost; the old "3 with nothing to repost" ended on
+    13/11/2026), never a copy the Page already posted, and room left for the reposts."""
     if n is None:
         return False  # an avatar without a Page never goes to a Repostagem Page: it has 1 avatar a day
     itens = _no_dia(pid, dia)
@@ -1335,12 +1552,17 @@ def _cabe(S: dict, rid: str, pid: str, dia: datetime, n: str | None = None, nome
     """With n, one of the Page's avatars of that day: it has room for its own video (1 in phases 1-2, 3 for the official
     one), up to the Page's daily limit (por_pagina). Without n, a video of an avatar the Roleta left without a Page:
     it only takes a place the Page still has that day after reserving its own Roleta avatars."""
+    lim = _rampa(pid, dia, S, rid)  # 27/11/2026: a new Page posts less in its first days
+    if lim is not None and len(_no_dia(pid, dia)) >= lim:
+        return False
     if roleta.repostagem(S["paginas"].get(rid)):
         return _cabe_repostagem(rid, pid, dia, n, nome)
     por_avatar, por_pagina = COTA_FASE.get(S["paginas"].get(rid, {}).get("fase"), COTA_PADRAO)
     itens = _no_dia(pid, dia)
     if len(itens) >= por_pagina:
         return False
+    if nome and _copia_do_dia_conflito(pid, dia, nome):
+        return False  # 27/11/2026 (item 13): one copy per Page a day is a rule now, not only a warning
     if n is not None:
         return sum(1 for i in itens if _avatar(i["nome"]) == n) < por_avatar
     return True
@@ -1372,15 +1594,17 @@ def _idioma_video(nome: str, origem: str = "", destinos: list[str] | None = None
     return "en"
 
 
-def _vaga_sem_pagina(S: dict, casadas: dict, dia: datetime, agora: float, idioma: str = "en") -> tuple[dict, int] | None:
+def _vaga_sem_pagina(S: dict, casadas: dict, dia: datetime, agora: float, idioma: str = "en",
+                     nome: str | None = None) -> tuple[dict, int] | None:
     """An avatar the Roleta leaves without a Page that day: the Page of phases 1-2 (of the same language) with the
-    fewest posts in that Roleta day (counting slots reserved by its own Roleta avatars) that still has room."""
+    fewest posts in that Roleta day (counting slots reserved by its own Roleta avatars) that still has room.
+    27/11/2026: never a Page that takes no new videos (_sem_ineditos: no access, dead, DM not checked)."""
     lang = _idioma(idioma)
     plano_dia = roleta.plano(S, dia.date().isoformat(), idioma=lang)
     livres = [(rid, p) for rid, pid in casadas.items()
               if roleta.idioma_de(S["paginas"].get(rid)) == lang
               and S["paginas"].get(rid, {}).get("fase") != 3 and not roleta.repostagem(S["paginas"].get(rid))
-              and not S["paginas"].get(rid, {}).get("pausada") and (p := _pagina(pid))]
+              and not S["paginas"].get(rid, {}).get("pausada") and (p := _pagina(pid)) and not _sem_ineditos(pid)]
 
     def _ocupacao(item_rp: tuple[str, dict]) -> tuple[int, int, int]:
         rid, p = item_rp
@@ -1393,7 +1617,7 @@ def _vaga_sem_pagina(S: dict, casadas: dict, dia: datetime, agora: float, idioma
         por_pagina = COTA_FASE.get(S["paginas"].get(rid, {}).get("fase"), COTA_PADRAO)[1]
         if _ocupacao((rid, p))[0] >= por_pagina:
             continue
-        if _cabe(S, rid, p["id"], dia) and (t := _vaga_no_dia(p["id"], dia, agora)):
+        if _cabe(S, rid, p["id"], dia, nome=nome) and (t := _vaga_no_dia(p["id"], dia, agora)):
             return p, t
     return None
 
@@ -1409,8 +1633,10 @@ def _vaga_roleta(nome: str, idioma: str | None = None) -> tuple[dict, int] | Non
     for dia in _dias_postagem(agora):  # 16/11/2026: one day only; a video that does not fit stays a draft
         rid = roleta.avatar_para_pagina(S, dia.date().isoformat(), idioma=lang).get(n)
         pagina = _pagina(casadas.get(rid, ""))
+        if pagina and _sem_ineditos(pagina["id"]):
+            pagina = None  # 27/11/2026: its Page takes no new videos (no access, dead, DM): the stock goes elsewhere
         if not pagina:
-            if lugar := _vaga_sem_pagina(S, casadas, dia, agora, idioma=lang):
+            if lugar := _vaga_sem_pagina(S, casadas, dia, agora, idioma=lang, nome=nome):
                 return lugar
             continue
         if _cabe(S, rid, pagina["id"], dia, n, nome) and (t := _vaga_no_dia(pagina["id"], dia, agora)):
@@ -1491,7 +1717,7 @@ def roleta_publica() -> dict | None:
         datas = [time.strftime("%Y-%m-%d", time.localtime(q - FIM_DO_DIA_H * 3600)) for q in ativos]
         data_ref = Counter(datas).most_common(1)[0][0]
     else:
-        data_ref = datetime.now().date().isoformat()
+        data_ref = dia_da_roleta().date().isoformat()  # o dia que está no ar (vira às 11h)
     casadas, plano = roleta.casar_paginas(S, contas().get("paginas", [])), roleta.plano(S, data_ref)
     return {"data": data_ref, "alterada_em": S.get("alterada_em") or S.get("copiada_em", 0), "paginas": [
         {"nome": p.get("nome", ""), "idioma": roleta.idioma_de(p), "fase": p.get("fase") or 1, "pagina": casadas.get(p["id"], ""), "pausada": bool(p.get("pausada")),
@@ -1523,8 +1749,12 @@ def _aplicar_avatares(refazer=False) -> int:
             continue
         lang = i.get("idioma") if i.get("idioma") in IDIOMAS else _idioma_video(i["nome"], i.get("origem", ""))
         lugar = _lugar_auto(i["nome"], idioma=lang)
+        if lugar and _md5_bloqueia(i, {lugar[0]["id"]}):
+            continue  # 27/11/2026 (item 3): this MP4 is already on another Page; it stays a draft without a Page
         if lugar:
-            i["destinos"], i["quando"], i["auto"], i["idioma"] = _destinos_drive(lugar[0]), lugar[1], True, _idioma(lugar[0].get("idioma"))
+            # 27/11/2026 (item 16): +-variacao_min drawn once for the video, inside the Page's rules
+            quando = _variar(i, lugar[0]["id"], lugar[1], agora) if lugar[1] else lugar[1]
+            i["destinos"], i["quando"], i["auto"], i["idioma"] = _destinos_drive(lugar[0]), quando, True, _idioma(lugar[0].get("idioma"))
             n += 1
     return n
 
@@ -1658,6 +1888,8 @@ def _scan_drive() -> None:
             novo["fonte_tam"] = st.st_size
             if pagina and not na_pasta:
                 novo["auto"] = True  # placed by the panel: placed again if its time goes by while still a draft
+                if quando:  # 27/11/2026 (item 16): the same +-minutes drawn once, as _aplicar_avatares does
+                    novo["quando"] = quando = _variar(novo, pagina["id"], quando)
             fila["drive_vistos"][rel] = marca
             _salvar()
         aviso = ("" if pagina else " · pasta sem Pagina conectada, marque o destino" if na_pasta
@@ -1712,7 +1944,7 @@ def _status_final(item: dict, agora: float) -> str:
     """Once every destination has its result: an error wins; a post Meta is still holding for later stays
     "agendado" (and can still be called back to draft) until its time comes, then it counts as posted."""
     res = item["resultados"].values()
-    if any(r["estado"] == "erro" for r in res):
+    if any(r["estado"] in ("erro", "incerto") for r in res):  # an uncertain send waits for the user under "Com erro"
         return "erro"
     if (item.get("quando") or 0) > agora and any(r["estado"] == "agendado_meta" for r in res):
         return "agendado"
@@ -1838,8 +2070,18 @@ def _conferir_meta() -> None:
                 if desde + CONFERIR_DEPOIS_S <= agora and r.get("conf_prox", 0) <= agora:
                     alvos.append((item["id"], dest, r["id"], desde))
     for iid, dest, vid, desde in alvos[:10]:
-        pagina = _pagina(dest.partition(":")[2])
-        if not pagina:
+        pid = dest.partition(":")[2]
+        pagina = _pagina(pid)
+        if not pagina or pid in (fila["config"].get("sem_acesso") or {}):
+            # 27/11/2026 (item 12): it used to be skipped in silence, so these posts were never confirmed nor cleaned
+            if not pagina:
+                _marcar_sem_acesso([(pid, ((fila["config"].get("sem_acesso") or {}).get(pid) or {}).get("nome") or pid,
+                                     "a Pagina nao esta mais conectada no Kakashi")])
+            with lock:
+                item = _item(iid)
+                if (r := item and item["resultados"].get(dest)) and not r.get("conf"):
+                    r["conf"] = "nao_conferivel"
+                    _salvar()
             continue
         novo = {}
         try:
@@ -1943,10 +2185,16 @@ def _ja_na_meta(iid: int, dest: str, pagina: dict) -> dict | None:
     TRAVA_TOLERANCIA_S) posted since the item entered the queue, whose id no item of the queue knows. Only an unknown
     post counts (normally every post on the Page is in the queue), so a video the queue already holds never blocks
     another one. If Meta cannot be asked, None: the video goes out as before."""
+    return _procurar_na_meta(iid, dest, pagina)[0]
+
+
+def _procurar_na_meta(iid: int, dest: str, pagina: dict) -> tuple[dict | None, bool]:
+    """_ja_na_meta, plus whether Meta could be asked at all (27/11/2026: an uncertain send is never sent again when
+    Meta did not answer)."""
     with lock:
         item = _item(iid)
         if not item or not dest.startswith("fb:"):
-            return None
+            return None, False
         dur = float((item.get("info") or {}).get("dur") or 0)
         desde = int(min(item.get("criado") or time.time(), item.get("quando") or time.time())) - 3600
         conhecidos = {r.get("id") for i in fila["itens"] for r in i.get("resultados", {}).values() if r.get("id")}
@@ -1959,13 +2207,13 @@ def _ja_na_meta(iid: int, dest: str, pagina: dict) -> dict | None:
                   if i is not item and i.get("status") in ("agendado", "erro") and dest in i.get("destinos", [])
                   and (i.get("resultados", {}).get(dest) or {}).get("estado") != "ok"]
     if not dur:
-        return None
+        return None, False
     try:
         dados = graph("GET", f"{pagina['id']}/videos", pagina["token"], fields="id,created_time,length",
                       since=desde, limit=50)
-    except (GraphError, OSError) as e:
-        _log(f"Trava: nao consegui conferir na Meta antes de postar atrasado ({e}); envio normal · {_nome_destino(dest)}")
-        return None
+    except (GraphError, OSError, http.client.HTTPException) as e:
+        _log(f"Trava: nao consegui conferir na Meta ({e}) · {_nome_destino(dest)}")
+        return None, False
     for v in dados.get("data", []):
         if not v.get("id") or v["id"] in conhecidos:
             continue
@@ -1978,22 +2226,26 @@ def _ja_na_meta(iid: int, dest: str, pagina: dict) -> dict | None:
             if any(q and abs(tam - d) <= TRAVA_TOLERANCIA_S and abs(em - q) < abs(em - meu_q) for q, d in rivais):
                 continue
             return {"id": v["id"], "tipo": "reels", "link": f"https://www.facebook.com/reel/{v['id']}/",
-                    "estado": "ok", "em": em, "conf": "ok", "trava": True}
-    return None
+                    "estado": "ok", "em": em, "conf": "ok", "trava": True}, True
+    return None, True
 
 
 def _postar_devidos() -> None:
     """One send to Meta per pass, at most one every ENVIO_INTERVALO_S, the earliest time first. A video scheduled
     far ahead is handed to Meta in its turn (Meta then holds it); one whose time is less than NATIVO_MIN_S away
-    waits for its time and goes out directly."""
+    waits for its time and goes out directly. 27/11/2026: a send cut after it went out is "incerto" (never retried by
+    itself, see _resolver_incertos), and a Page without access or with incertos_travam uncertain sends today waits."""
     if fila.get("bloqueio") or time.time() - _envio["ultimo"] < ENVIO_INTERVALO_S or _esperando_nuvem():
         return
     agora = time.time()
     with lock:
         caidas = (fila.get("tokens_caidos") or {}).get("ids", [])  # those wait for the reconnection, with no error
+        paradas = _paginas_sem_envio()  # no access, or stopped by uncertain sends: they wait too, with no error
         alvos = sorted((i.get("quando") or 0, i["id"], d, meta) for i in fila["itens"] if i["status"] == "agendado"
-                       for d, meta in _devidos(i, agora) if d.partition(":")[2] not in caidas)
+                       for d, meta in _devidos(i, agora) if d.partition(":")[2] not in caidas
+                       and d.partition(":")[2] not in paradas)
     for _, iid, dest, meta in alvos:
+        pid = dest.partition(":")[2]
         with lock:
             item = _item(iid)
             if not item or item["status"] != "agendado" or dest in item["resultados"]:
@@ -2001,16 +2253,23 @@ def _postar_devidos() -> None:
             if novo := _respiro(item, dest, agora):
                 if novo != item.get("quando"):
                     item["quando"] = novo
+                    _cascata(item, pid)
                     _salvar()
                     _log(f"Adiado para {_quando_txt(novo)} · {_nome_destino(dest)} · {item['nome']} · 3h depois do ultimo video da Pagina")
                 continue
             if meta and item.get("quando") and item["quando"] - time.time() < NATIVO_MIN_S:
                 item["quando"] = int(time.time() + NATIVO_MIN_S + 60)
+                _cascata(item, pid)  # 27/11/2026 (item 19): the Page's next videos move too, keeping the 3h
                 _salvar()
             item["andamento"] = f"Enviando para {_nome_destino(dest)}..."
+            if fila["config"].get("envio_incerto", True):
+                # 27/11/2026 (item 1): marked before the upload; if the panel dies in the middle, iniciar() turns it
+                # into an uncertain send instead of sending it again
+                item["enviando_desde"], item["enviando_dest"] = int(time.time()), dest
+                _salvar()
             path, legenda, info = VIDEOS / item["arquivo"], item["legenda"], item["info"]
             quando = item["quando"] if meta else None
-            pagina = _pagina(dest.partition(":")[2])
+            pagina = _pagina(pid)
             # A late video is checked on the Page before going out; a repost always is (since 15/11/2026): the same
             # MP4 goes to the same Page more than once, and that is where the duplicates of 15/11 came from.
             atrasado = (not meta and (item.get("quando") or agora) < agora - TRAVA_ATRASO_S) or bool(item.get("repost_de"))
@@ -2020,7 +2279,7 @@ def _postar_devidos() -> None:
             # on the PC: leave it scheduled for the PC instead of failing it here.
             with lock:
                 if item := _item(iid):
-                    item["andamento"] = ""
+                    _fim_envio(item)
                     item["so_pc"] = True
                     _salvar()
             _log(f"Arquivo nao chegou a Nuvem; fica para o PC postar quando voltar · {_nome_destino(dest)} · {nome_item}")
@@ -2029,7 +2288,7 @@ def _postar_devidos() -> None:
             with lock:
                 if item := _item(iid):
                     item["resultados"][dest] = achado
-                    item["andamento"] = ""
+                    _fim_envio(item)
                     item.pop("tentativas", None)
                     if not _restantes(item):
                         item["status"] = _status_final(item, time.time())
@@ -2037,7 +2296,7 @@ def _postar_devidos() -> None:
             _log(f"Ja estava na Meta, nao repostei · {_nome_destino(dest)} · {nome_item} · saiu em "
                  f"{_quando_txt(achado['em'])} (mesma duracao, video que a fila nao conhecia)")
             continue
-        bloqueio, restrita = None, False
+        bloqueio, restrita, incerto = None, False, False
         try:
             if not pagina:
                 raise GraphError("essa Pagina nao esta mais conectada")
@@ -2050,7 +2309,8 @@ def _postar_devidos() -> None:
                 _envio["ultimo"] = time.time()
                 with lock:
                     if item := _item(iid):
-                        item["andamento"] = ""
+                        _fim_envio(item)
+                        _salvar()
                 _log(f"Sem internet agora; tento de novo em {f'{ENVIO_INTERVALO_S / 60:g}'.replace('.', ',')} min · {_nome_destino(dest)}")
                 return
             if isinstance(e, GraphError) and e.code == 190:  # the token fell before the check saw it: test them now
@@ -2058,10 +2318,20 @@ def _postar_devidos() -> None:
                 _tokens["checado"] = 0
                 with lock:
                     if item := _item(iid):
-                        item["andamento"] = ""
+                        _fim_envio(item)
+                        _salvar()
                 _log(f"Token recusado; o video espera a reconexao · {_nome_destino(dest)}")
                 return
-            res = {"estado": "erro", "erro": str(e)}
+            if isinstance(e, GraphError) and e.code == "incerto" and fila["config"].get("envio_incerto", True):
+                # 27/11/2026 (item 1): Meta may have posted it and only the answer got lost. Before, this was a
+                # "temporary failure" retried 3 times by itself, and the video could go out twice
+                incerto = True
+                res = {"estado": "incerto", "meta": bool(quando),
+                       "erro": f"envio incerto ({e}): a Meta pode ter publicado. O Kakashi confere na Pagina e nao "
+                               "reenvia sozinho",
+                       **({"id_envio": e.video_id} if getattr(e, "video_id", None) else {})}
+            else:
+                res = {"estado": "erro", "erro": str(e)}
             if isinstance(e, GraphError) and e.bloqueio:
                 bloqueio = e
             restrita = isinstance(e, GraphError) and e.code == RESTRICAO_COD
@@ -2072,7 +2342,7 @@ def _postar_devidos() -> None:
                 tent = int((item or {}).get("tentativas") or 0) + 1
                 if item and tent < 3:
                     item["tentativas"] = tent
-                    item["andamento"] = ""
+                    _fim_envio(item)
                     item["quando"] = int(max(item.get("quando") or 0, time.time()) + 600)
                     _salvar()
                     _log(f"Falha temporaria ({res['erro']}); tentativa automatica {tent}/3 em 10 min · {_nome_destino(dest)} · {item['nome']}")
@@ -2084,9 +2354,11 @@ def _postar_devidos() -> None:
                 if res.get("estado") != "erro":
                     item.pop("tentativas", None)
                 item["resultados"][dest] = res
-                item["andamento"] = ""
+                _fim_envio(item)
                 if not _restantes(item):
                     item["status"] = _status_final(item, time.time())
+                if res.get("estado") in ("ok", "agendado_meta"):
+                    _md5_registrar(item, pid)
                 _salvar()
         if item and res.get("id") and dest.startswith("fb:"):
             radar_mod = sys.modules.get("radar")
@@ -2095,16 +2367,21 @@ def _postar_devidos() -> None:
                     radar_mod.registrar_item(item, dest, res["id"])
                 except Exception:
                     pass
-        verbo = {"ok": "Postado", "agendado_meta": f"Agendado na Meta para {_quando_txt(quando or 0)}"}.get(
-            res["estado"], "ERRO")
+        verbo = {"ok": "Postado", "agendado_meta": f"Agendado na Meta para {_quando_txt(quando or 0)}",
+                 "incerto": "ENVIO INCERTO"}.get(res["estado"], "ERRO")
         _log(f"{verbo} · {_nome_destino(dest)} · {item['nome'] if item else iid}" +
              (f" · {res['erro']}" if res.get("erro") else ""))
-        if res.get("estado") == "erro" and not bloqueio:
+        if incerto:
+            _alerta_discord(f"incerto:{iid}:{dest}", f"⚠️ **Envio incerto** (a conexão caiu depois do envio; a Meta pode ter "
+                            f"publicado)\nPágina: **{_nome_destino(dest)}**\nVídeo: `{item['nome'] if item else iid}`\n"
+                            "O Kakashi confere na Página e não reenvia sozinho.")
+            _contar_incerto(pid)
+        elif res.get("estado") == "erro" and not bloqueio:
             _alerta_discord(f"erro:{iid}:{dest}", f"❌ **Falha ao postar vídeo (após 3 tentativas)**\nPágina: **{_nome_destino(dest)}**\nVídeo: `{item['nome'] if item else iid}`\nMotivo: {res.get('erro', '')}")
         if bloqueio:
             _bloquear(bloqueio)
         if restrita:
-            _pagina_restrita(dest.partition(":")[2], res["erro"])
+            _pagina_restrita(pid, res["erro"])
         break
 
 
@@ -2124,6 +2401,211 @@ def _respiro(item: dict, dest: str, agora: float) -> int | None:
     # Round UP to the next full minute (+ 59) so novo - max(perto) is always >= INTERVALO_PAGINA_S
     novo = ((int(max(max(perto) + INTERVALO_PAGINA_S, agora + 15 * 60)) + 59) // 60) * 60
     return novo if novo != item.get("quando") else None
+
+
+def _cascata(item: dict, pid: str) -> int:
+    """27/11/2026 (item 19, written as a known flaw in Kakashi/Postagem.md since 11/11): when a video's time moves later
+    (now + 21 min for Meta's scheduler, or _respiro), the Page's next videos not handed to Meta yet move too, each
+    INTERVALO_PAGINA_S after the one before, so the queue never shows two of them less than 3h apart. Caller holds
+    `lock`. Returns how many moved."""
+    if not fila["config"].get("cascata_atraso", True) or not item.get("quando"):
+        return 0
+    dest = f"fb:{pid}"
+    seguintes = sorted((o for o in fila["itens"] if o is not item and o.get("quando") and o["quando"] >= item["quando"] - 60
+                        and o["status"] in ("rascunho", "agendado") and not o.get("andamento")
+                        and any(d.partition(":")[2] == pid for d in o["destinos"])
+                        and not (o["resultados"].get(dest) or o["resultados"].get(f"ig:{pid}"))),
+                       key=lambda o: (o["quando"], o["id"]))
+    anterior, mudaram = item["quando"], 0
+    for o in seguintes:
+        if o["quando"] - anterior >= INTERVALO_PAGINA_S:
+            break  # far enough: the ones after it already were
+        novo = -(-int(anterior + INTERVALO_PAGINA_S) // 60) * 60
+        if time.localtime(novo).tm_min == 0:
+            novo += 2 * 60  # never on the hour
+        o["quando"], anterior, mudaram = novo, novo, mudaram + 1
+    if mudaram:
+        _log(f"{_nome_destino(dest)}: {mudaram} video(s) seguinte(s) andaram junto para manter 3h entre os videos")
+    return mudaram
+
+
+def _fim_envio(item: dict) -> None:
+    item["andamento"] = ""
+    item.pop("enviando_desde", None)
+    item.pop("enviando_dest", None)
+
+
+# ─── Uncertain sends (27/11/2026, item 1 of the Zerum comparison) ───
+# A send whose connection was cut after it went out (or while the panel died in the middle of it) may have been posted.
+# It is never sent again by itself: the Page is looked up (_ja_na_meta, same length and an id the queue does not know);
+# found, it counts as posted; not found or no answer from Meta, it waits for the user ("Reenviar mesmo assim" runs the
+# same lookup first; "Marcar como postado"). incertos_travam of them in one Roleta day stop the Page until the next one.
+INCERTO_ESPERA_S = 5 * 60   # Meta needs a moment to list a video it has just taken
+INCERTO_CHECAGENS = 3       # automatic lookups of one uncertain send, 10 min apart
+
+
+def _travada_incertos(pid: str, dia: str | None = None) -> int:
+    """How many uncertain sends stopped the Page today (0 when it is not stopped)."""
+    lim = int(fila["config"].get("incertos_travam") or 0)
+    reg = fila.get("incertos_dia", {}).get(pid) or {}
+    hoje = dia or dia_da_roleta().date().isoformat()
+    return reg.get("n", 0) if lim and reg.get("dia") == hoje and reg.get("n", 0) >= lim else 0
+
+
+def _paginas_sem_envio() -> set[str]:
+    """Pages nothing is sent to now: no access while still connected (a profile with the app blocked: its videos wait;
+    a Page gone from every profile fails as before, "essa Pagina nao esta mais conectada") or stopped by uncertain
+    sends today. Caller holds `lock`."""
+    hoje = dia_da_roleta().date().isoformat()
+    conectadas = {p["id"] for p in contas().get("paginas", [])}
+    return (set(fila["config"].get("sem_acesso") or {}) & conectadas) | {
+        pid for pid in fila.get("incertos_dia", {}) if _travada_incertos(pid, hoje)}
+
+
+def _contar_incerto(pid: str) -> None:
+    hoje = dia_da_roleta().date().isoformat()
+    lim = int(fila["config"].get("incertos_travam") or 0)
+    with lock:
+        dias = fila.setdefault("incertos_dia", {})
+        for p in [p for p, r in dias.items() if r.get("dia") != hoje]:
+            del dias[p]  # only today's count matters
+        reg = dias.setdefault(pid, {"dia": hoje, "n": 0})
+        reg["n"] += 1
+        travou = bool(lim) and reg["n"] == lim
+        if travou:
+            reg["desde"] = int(time.time())
+        _salvar()
+    if travou:
+        nome = _nome_destino(f"fb:{pid}")
+        _log(f"{nome}: {lim} envios incertos hoje. A Pagina nao recebe envios ate o dia seguinte (o dia vira as {FIM_DO_DIA_H}h).")
+        _alerta_discord(f"incertos:{pid}:{hoje}", f"⛔ **{nome}: {lim} envios incertos hoje.** A Página fica sem envios até o "
+                        f"dia seguinte (vira às {FIM_DO_DIA_H}h). Confira na Página o que saiu e use “Reenviar mesmo assim” "
+                        "ou “Marcar como postado” na aba Postagem.")
+
+
+def _achado_para(r: dict, achado: dict, item: dict) -> dict:
+    """What the lookup found, as the result: a scheduled send that is there stays "agendado_meta" (checked later by
+    _conferir_meta) while its time has not come."""
+    if r.get("meta") and (item.get("quando") or 0) > time.time():
+        return {k: v for k, v in achado.items() if k not in ("conf",)} | {"estado": "agendado_meta"}
+    return achado
+
+
+def _resolver_incertos() -> None:
+    """Worker step: each uncertain Facebook send is looked up on its Page (INCERTO_CHECAGENS times, 10 min apart);
+    found, it counts as posted. Nothing is ever sent again from here."""
+    if not fila["config"].get("envio_incerto", True) or fila.get("bloqueio"):
+        return
+    agora = time.time()
+    with lock:
+        alvos = [(i["id"], d) for i in fila["itens"] for d, r in i["resultados"].items()
+                 if r.get("estado") == "incerto" and d.startswith("fb:") and r.get("checagens", 0) < INCERTO_CHECAGENS
+                 and r.get("checar_em", r.get("em", 0) + INCERTO_ESPERA_S) <= agora]
+    for iid, dest in alvos[:3]:
+        pagina = _pagina(dest.partition(":")[2])
+        achado, respondeu = _procurar_na_meta(iid, dest, pagina) if pagina else (None, False)
+        with lock:
+            item = _item(iid)
+            r = item and item["resultados"].get(dest)
+            if not r or r.get("estado") != "incerto":
+                continue
+            if achado:
+                item["resultados"][dest] = _achado_para(r, achado, item)
+                if not _restantes(item):
+                    item["status"] = _status_final(item, time.time())
+                _md5_registrar(item, dest.partition(":")[2])
+            else:
+                r.update(checagens=r.get("checagens", 0) + 1, checar_em=int(agora) + 600,
+                         conferido="nao_achado" if respondeu else "sem_resposta")
+            _salvar()
+        if achado:
+            _log(f"Envio incerto conferido: estava na Meta (saiu {_quando_txt(achado['em'])}) · {_nome_destino(dest)} · {item['nome']}")
+
+
+def _reconciliar_envios() -> int:
+    """On opening: a video still marked as being sent means the panel closed in the middle of the upload. Meta may have
+    it, so it becomes an uncertain send for that destination instead of going out again. Caller holds `lock`."""
+    n = 0
+    for item in fila["itens"]:
+        dest = item.pop("enviando_dest", None)
+        desde = item.pop("enviando_desde", None)
+        if not dest or not desde or dest in item["resultados"] or not fila["config"].get("envio_incerto", True):
+            continue
+        item["resultados"][dest] = {"estado": "incerto", "em": int(desde), "meta": bool(item.get("quando") and
+                                                                                      item["quando"] > desde + NATIVO_MIN_S),
+                                    "erro": "envio incerto: o painel fechou no meio do envio. O Kakashi confere na "
+                                            "Pagina e nao reenvia sozinho"}
+        if not _restantes(item):
+            item["status"] = _status_final(item, time.time())
+        n += 1
+    return n
+
+
+def incerto(body: dict) -> str:
+    """The user's call on an uncertain send: {"id", "acao": "reenviar" | "postado", "dest" (optional: all of them)}.
+    "reenviar" looks the video up on the Page first: found, it is marked posted; Meta not answering, nothing is sent."""
+    acao = body.get("acao")
+    if acao not in ("reenviar", "postado"):
+        raise Recusa("Acao invalida.")
+    with lock:
+        item = _item(body.get("id"))
+        if not item:
+            raise Recusa("Video nao encontrado na fila.")
+        dests = [d for d, r in item["resultados"].items() if r.get("estado") == "incerto"
+                 and (not body.get("dest") or d == body.get("dest"))]
+        if not dests:
+            raise Recusa("Esse video nao tem envio incerto.")
+        if item.get("andamento"):
+            raise Recusa("Esse video esta sendo enviado agora. Espere terminar.")
+    if acao == "postado":
+        with lock:
+            for d in dests:
+                r = item["resultados"][d]
+                item["resultados"][d] = {"estado": "ok", "em": r.get("em") or int(time.time()), "conf": "ok", "manual": True,
+                                         **({"id": r["id_envio"]} if r.get("id_envio") else {})}
+                _md5_registrar(item, d.partition(":")[2])
+            if not _restantes(item):
+                item["status"] = _status_final(item, time.time())
+            _salvar()
+        _log(f"Marcado como postado pelo usuario (envio incerto) · {item['nome']}")
+        return "Marcado como postado."
+    achados, sem_resposta, reenviar = [], [], []
+    for d in dests:
+        pagina = _pagina(d.partition(":")[2])
+        if d.startswith("fb:"):
+            achado, respondeu = _procurar_na_meta(item["id"], d, pagina) if pagina else (None, False)
+            if achado:
+                achados.append((d, achado))
+                continue
+            if not respondeu:
+                sem_resposta.append(d)
+                continue
+        reenviar.append(d)  # Instagram cannot be looked up: the user decided
+    with lock:
+        for d, achado in achados:
+            item["resultados"][d] = _achado_para(item["resultados"][d], achado, item)
+            _md5_registrar(item, d.partition(":")[2])
+        for d in reenviar:
+            item["resultados"].pop(d, None)
+        if reenviar:
+            item["status"] = "agendado"
+            if (item.get("quando") or 0) < time.time():
+                item["quando"] = int(time.time())
+        elif not _restantes(item):
+            item["status"] = _status_final(item, time.time())
+        _salvar()
+    if reenviar:
+        wake.set()
+    partes = ([f"ja estava na Meta em {', '.join(_nome_destino(d) for d, _ in achados)}: marcado como postado, sem reenviar"]
+              if achados else []) + \
+        ([f"a Meta nao respondeu para conferir {', '.join(map(_nome_destino, sem_resposta))}: nada foi reenviado, tente "
+          "de novo em instantes"] if sem_resposta else []) + \
+        ([f"reenviando para {', '.join(map(_nome_destino, reenviar))} (nao estava na Pagina)"] if reenviar else [])
+    _log(f"Envio incerto · {item['nome']} · " + "; ".join(partes))
+    msg = "; ".join(partes)
+    if sem_resposta and not achados and not reenviar:
+        raise Recusa(msg[0].upper() + msg[1:] + ".")
+    return msg[0].upper() + msg[1:] + "."
 
 
 RESTRICAO_COD = 368  # Meta: "for security reasons your account has limited access for a few days"
@@ -2261,7 +2743,8 @@ def _auto_paginas() -> None:
     try:
         msg = atualizar_paginas()
     except Recusa as e:
-        _log(f"Atualizacao automatica das Paginas: {e}")
+        if not getattr(e, "so_bloqueio", False):  # 27/11/2026: a blocked app is logged once a day, not every hour
+            _log(f"Atualizacao automatica das Paginas: {e}")
         return
     if not msg.startswith("Nada novo"):
         _log(f"Paginas atualizadas sozinhas. {msg}")
@@ -2311,11 +2794,17 @@ def _limpar_postados() -> None:
     def saiu(i: dict) -> float:  # when it went out: its time, or the last answer from Meta
         return max([i.get("quando") or 0] + [r.get("em", 0) for r in i["resultados"].values()])
     with lock:
-        # only what Meta confirmed: a post that never showed up keeps its video here to send again
+        # only what Meta confirmed: a post that never showed up keeps its video here to send again. 27/11/2026: a post
+        # of a Page without access ("nao_conferivel") leaves too, or it would stay forever (item 12)
         velhos = [i for i in fila["itens"] if i["status"] == "postado" and saiu(i) < agora - dias * 86400
-                  and all(r.get("conf") == "ok" for r in i["resultados"].values())]
+                  and all(r.get("conf") in ("ok", "nao_conferivel") for r in i["resultados"].values())]
         for i in velhos:
             fila["itens"].remove(i)
+        md5s = fila.setdefault("md5_paginas", {})
+        for md5 in list(md5s):  # what went out more than MD5_GUARDA_DIAS ago is forgotten
+            md5s[md5] = {p: t for p, t in md5s[md5].items() if t > agora - MD5_GUARDA_DIAS * 86400}
+            if not md5s[md5]:
+                del md5s[md5]
         if velhos:
             _salvar()
     if not velhos:
@@ -2348,6 +2837,8 @@ def _alerta_discord(chave: str, texto: str) -> None:
             alertas = fila.setdefault("alertas_discord", {})
             if agora - int(alertas.get(chave) or 0) < 6 * 3600:
                 return
+            for k in [k for k, t in alertas.items() if agora - int(t or 0) > 7 * 86400]:
+                del alertas[k]  # 27/11/2026: keys now carry a day or ids; old ones would pile up
             alertas[chave] = agora
             _salvar()
         r_cfg = _load(DIR / "radar.json", {}).get("config", {})
@@ -2370,7 +2861,7 @@ def _checar_atrasos() -> None:
     if _envio["ultimo"] and agora - _envio["ultimo"] < 15 * 60:
         return
     with lock:
-        caidas = set((fila.get("tokens_caidos") or {}).get("ids", []))
+        caidas = set((fila.get("tokens_caidos") or {}).get("ids", [])) | _paginas_sem_envio()  # those wait on purpose
         atrasados = [
             i for i in fila.get("itens", [])
             if i.get("status") == "agendado" and i.get("quando") and agora - i["quando"] > 45 * 60
@@ -2399,8 +2890,9 @@ def _manter_acordado() -> None:
 def _worker() -> None:
     while True:
         for passo in (_manter_acordado, _sincronizar_nuvem, _checar_tokens, _auto_paginas, _scan_entrada, _scan_drive, _scan_kakashi,
-                      _repor_auto, *EXTRA_PASSOS, _postar_devidos, _acompanhar_meta, _conferir_meta, _checar_atrasos,
-                      _limpar_postados):
+                      _ler_radar_postagem, _repor_auto, *EXTRA_PASSOS, _preencher_vagas_vazias, _postar_devidos,
+                      _acompanhar_meta, _conferir_meta, _resolver_incertos, _checar_atrasos, _limpar_postados,
+                      _md5_pendentes, _ensaio_diario):
             try:
                 passo()
             except Exception as e:  # keep the loop alive whatever one pass hits
@@ -2414,6 +2906,8 @@ def iniciar() -> None:
     with lock:
         if "vistos" not in fila:
             _marcar_vistos()
+        if n_inc := _reconciliar_envios():  # 27/11/2026: closed in the middle of a send: uncertain, not sent again
+            _log(f"{n_inc} envio(s) ficaram incertos: o painel fechou no meio do envio. O Kakashi confere na Pagina.")
         for item in fila["itens"]:
             item["andamento"] = ""  # whatever was running when the panel closed starts over
         if fila["config"]["avatar_paginas"] is None:
@@ -2448,6 +2942,640 @@ def iniciar() -> None:
     except OSError:
         pass
     threading.Thread(target=_worker, daemon=True).start()
+
+
+# ─── Distribution rules (27/11/2026, from the Zerum comparison) ───
+# docs/analises/zerum-x-kakashi-publicacao.md, items 2, 3, 4, 5, 7, 11, 13, 15 and 16. Each one reads its key in
+# fila["config"] (see the top of this file) and is switched off there.
+
+
+def _pids(item: dict) -> set[str]:
+    return {d.partition(":")[2] for d in item.get("destinos", [])}
+
+
+def _nomes_paginas(pids) -> str:
+    sem = fila["config"].get("sem_acesso") or {}
+    return ", ".join(((_pagina(p) or {}).get("nome") or (sem.get(p) or {}).get("nome") or p).strip() for p in pids)
+
+
+# ── Item 3: the same MP4 never on two Pages ──
+# Meta treats the same file on two Pages as repeated content. Until now only the copy number (copia_ja_na_pagina) and
+# the champion's exclusivity kept it apart, so a manual placement, the Escala Cruzada or a Drive re-import could send
+# one file to two Pages. A repost on its own Page is the same file on purpose and is never blocked.
+MD5_GUARDA_DIAS = 120  # how long a posted MP4 is remembered after the cleaning took it off the list
+_md5_cache: dict[tuple, str] = {}
+
+
+def _md5_arquivo(path: Path) -> str | None:
+    """The md5 of the whole file, cached by path + size + mtime so a GB file is read once."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    chave = (str(path), st.st_size, st.st_mtime_ns)
+    if chave not in _md5_cache:
+        h = hashlib.md5()
+        try:
+            with open(path, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    h.update(chunk)
+        except OSError:
+            return None
+        _md5_cache[chave] = h.hexdigest()
+    return _md5_cache[chave]
+
+
+def _md5_conflito(item: dict, pids) -> list[str]:
+    """The Pages besides `pids` where this same MP4 already is (in the queue, posted, or posted and cleaned up)."""
+    md5 = item.get("md5")
+    if not md5:
+        return []
+    outras = set(fila.get("md5_paginas", {}).get(md5, {}))
+    for o in fila["itens"]:
+        if o is not item and o.get("md5") == md5 and (item.get("id") is None or o["id"] != item["id"]):
+            outras |= _pids(o) | {d.partition(":")[2] for d in o.get("resultados", {})}
+    return sorted(outras - set(pids))
+
+
+def _md5_bloqueia(item: dict, pids) -> bool:
+    return fila["config"].get("md5_entre_paginas") == "bloquear" and bool(_md5_conflito(item, pids))
+
+
+def _md5_depois_de_preparar(item: dict) -> None:
+    """Once the md5 is known: a video the panel placed by itself on a Page while the same file is on another one goes
+    back to a draft without a Page (a Page's Drive folder or the user's choice keeps it, and scheduling asks first).
+    Caller holds `lock`."""
+    if fila["config"].get("md5_entre_paginas") != "bloquear" or item.get("repost_de") or not item.get("auto"):
+        return
+    if item["destinos"] and (outras := _md5_conflito(item, _pids(item))):
+        item["destinos"], item["quando"] = [], None
+        item["avisos"].append(f"O mesmo MP4 ja esta (ou ja foi) em {_nomes_paginas(outras)}: ficou sem Pagina. "
+                              "Precisa de um video regerado.")
+        _log(f"Mesmo MP4 em outra Pagina ({_nomes_paginas(outras)}): {item['nome']} ficou sem Pagina")
+
+
+def _md5_registrar(item: dict, pid: str, quando: float | None = None) -> None:
+    """Caller holds `lock`."""
+    if item.get("md5"):
+        fila.setdefault("md5_paginas", {}).setdefault(item["md5"], {})[pid] = int(quando or time.time())
+
+
+def _md5_pendentes() -> None:
+    """Worker step: the md5 of videos that came in before this rule, a few per pass (each file is read once)."""
+    with lock:
+        alvos = [(i["id"], VIDEOS / i["arquivo"]) for i in fila["itens"]
+                 if "md5" not in i and i["status"] != "preparando" and i.get("arquivo")][:3]
+    for iid, f in alvos:
+        md5 = _md5_arquivo(f)
+        with lock:
+            item = _item(iid)
+            if not item or "md5" in item:
+                continue
+            item["md5"] = md5 or ""  # "": the file is gone, not tried again
+            for d, r in item["resultados"].items():
+                if r.get("estado") in ("ok", "agendado_meta"):
+                    _md5_registrar(item, d.partition(":")[2], r.get("em"))
+            _salvar()
+
+
+# ── Radar data (read only): dead Pages (item 4), the ramp's early graduation (item 2), learned times (item 15) ──
+RADAR_LER_S = 600            # the radar is read again every 10 minutes...
+APRENDER_S = 3600            # ...and the posting times are learned again every hour
+MADURO_S = 24 * 3600         # a younger video says nothing yet (radar.MADURO_H)
+HORA_MIN_POSTS = 3           # a 1-hour band needs this many new videos of the Page to be compared
+RADAR_REPOSTS = ("Repost", "Remix")  # radar.REPOSTS: never in a Page's normal
+_radar_pg: dict = {"lido": 0.0, "aprendido_em": 0.0, "formadas": set(), "aprendidos": {}}
+
+
+def _radar_posts() -> dict:
+    radar = sys.modules.get("radar")  # loaded by the panel; read here only, so no import cycle
+    posts = (getattr(radar, "estado", None) or {}).get("posts") if radar else None
+    if posts is None:
+        posts = _load(DIR / "radar.json", {}).get("posts") or {}
+    return dict(posts)
+
+
+def _ineditos_por_pagina(posts: dict, agora: float, formatura: int = 0) -> tuple[dict[str, list], set[str]]:
+    """(page id -> [(created, views)] of its new videos at least MADURO_S old, the Pages with a new video of
+    `formatura` views or more at any age)."""
+    por_pagina, formadas = {}, set()
+    for p in posts.values():
+        dest = str(p.get("dest") or "")
+        if not dest.startswith("fb:") or p.get("views") is None or p.get("formato") in RADAR_REPOSTS:
+            continue
+        pid = dest.partition(":")[2]
+        if formatura and p["views"] >= formatura:
+            formadas.add(pid)
+        if p.get("criado") and agora - p["criado"] >= MADURO_S:
+            por_pagina.setdefault(pid, []).append((int(p["criado"]), int(p["views"])))
+    return por_pagina, formadas
+
+
+def _calc_horarios_aprendidos(por_pagina: dict[str, list], min_posts: int) -> dict[str, dict]:
+    """27/11/2026 (item 15): a Page with min_posts new videos measured gets the 3 one-hour bands with the best median
+    score (views / the Page's median), at least INTERVALO_PAGINA_S apart and inside the posting window (11h to 6h),
+    instead of the default 11h/14h/17h. The radar's own faixa_horario has 6-hour bands, too wide to give 3 times 3h
+    apart, so the bands here are of one hour."""
+    janela = (HORA_LIMITE_H - FIM_DO_DIA_H) % 24  # 19: from 11h to 5h, positions 0..18 of the Roleta day
+    passo = INTERVALO_PAGINA_S // 3600
+    out = {}
+    for pid, lista in por_pagina.items():
+        n = len(lista)
+        if n < min_posts:
+            out[pid] = {"horarios": None, "posts": n, "motivo": f"{n} inéditos medidos no radar; aprende com {min_posts}"}
+            continue
+        base = median(v for _, v in lista) or 1
+        por_hora: dict[int, list] = {}
+        for criado, v in lista:
+            por_hora.setdefault(time.localtime(criado).tm_hour, []).append(v / base)
+        cands = sorted(((median(s), len(s), h) for h, s in por_hora.items()
+                        if len(s) >= HORA_MIN_POSTS and (h - FIM_DO_DIA_H) % 24 < janela), reverse=True)
+        escolhidos = []
+        for sc, k, h in cands:
+            pos = (h - FIM_DO_DIA_H) % 24
+            if all(abs(pos - p2) >= passo for p2, _, _ in escolhidos):
+                escolhidos.append((pos, h, sc))
+            if len(escolhidos) == 3:
+                break
+        if len(escolhidos) < 3:
+            out[pid] = {"horarios": None, "posts": n,
+                        "motivo": f"{n} inéditos, mas só {len(escolhidos)} faixa(s) de 1h com {HORA_MIN_POSTS}+ vídeos "
+                                  "e 3h entre elas: fica o padrão"}
+            continue
+        escolhidos.sort()
+        out[pid] = {"horarios": [f"{h:02d}:00" for _, h, _ in escolhidos], "posts": n,
+                    "motivo": f"aprendido de {n} inéditos: " + ", ".join(
+                        f"{h}h ({str(round(sc, 1)).replace('.', ',')}× a mediana)" for _, h, sc in escolhidos)}
+    return out
+
+
+def _atualizar_mortas(por_pagina: dict[str, list]) -> None:
+    """27/11/2026 (item 4): a Page with pagina_morta["posts"] new videos measured and a median below
+    pagina_morta["mediana"] views takes no new videos from the automatic placement (it is not paused: reposts and what
+    is already scheduled go on). The radar's ranking already says "quase sem entrega" below 100; now it acts on it.
+    One alert when a Page becomes dead."""
+    regra = fila["config"].get("pagina_morta") or {}
+    conectadas = {p["id"]: p["nome"] for p in contas().get("paginas", [])}
+    novas, sairam = [], []
+    with lock:
+        mortas = fila.setdefault("paginas_mortas", {})
+        agora_m = {}
+        if regra:
+            n_min, med_max = int(regra.get("posts") or 14), float(regra.get("mediana") or 100)
+            for pid, lista in por_pagina.items():
+                recentes = sorted(lista, reverse=True)[:max(n_min, 30)]
+                if pid in conectadas and len(recentes) >= n_min and (med := median(v for _, v in recentes)) < med_max:
+                    agora_m[pid] = (len(recentes), med)
+        sairam = [pid for pid in mortas if pid not in agora_m]
+        novas = [pid for pid in agora_m if pid not in mortas]
+        for pid in sairam:
+            del mortas[pid]
+        mudou = bool(novas or sairam)
+        for pid, (n, med) in agora_m.items():
+            antes = dict(mortas.get(pid) or {"desde": int(time.time())})
+            mortas[pid] = {**antes, "posts": n, "mediana": round(med), "nome": conectadas.get(pid, pid)}
+            mudou = mudou or antes.get("mediana") != round(med)
+        if mudou:
+            _salvar()
+    if novas:
+        txt = ", ".join(f"{conectadas.get(p, p)} (mediana {fila['paginas_mortas'][p]['mediana']} em "
+                        f"{fila['paginas_mortas'][p]['posts']})" for p in novas)
+        _log(f"Pagina(s) morta(s): {txt}. Deixam de receber ineditos novos (reposts e agendados seguem); decida se pausa.")
+        _alerta_discord(f"morta:{','.join(sorted(novas))}", f"💀 **Página(s) quase sem entrega:** {txt}. Elas deixam de "
+                        "receber inéditos novos na colocação automática (reposts e agendados seguem). Decida se pausa.")
+    if sairam:
+        _log(f"Voltaram a receber ineditos (nao estao mais mortas): {', '.join(conectadas.get(p, p) for p in sairam)}.")
+
+
+def _ler_radar_postagem(forcar: bool = False) -> None:
+    """Worker step: reads the radar (never writes it) for the dead Pages, the ramp and the learned times."""
+    agora = time.time()
+    if not forcar and agora - _radar_pg["lido"] < RADAR_LER_S:
+        return
+    _radar_pg["lido"] = agora
+    cfg = fila["config"]
+    por_pagina, formadas = _ineditos_por_pagina(_radar_posts(), agora, int(cfg.get("rampa_formatura_views") or 0))
+    _radar_pg["formadas"] = formadas
+    if forcar or agora - _radar_pg["aprendido_em"] >= APRENDER_S:
+        _radar_pg["aprendido_em"] = agora
+        ha = cfg.get("horario_aprendido") or {}
+        _radar_pg["aprendidos"] = _calc_horarios_aprendidos(por_pagina, int(ha.get("min_posts") or 30))
+    _atualizar_mortas(por_pagina)
+
+
+def _horario_aprendido(pid: str) -> list[str] | None:
+    ha = fila["config"].get("horario_aprendido") or {}
+    return (_radar_pg["aprendidos"].get(pid) or {}).get("horarios") if ha.get("ativo") else None
+
+
+def _fonte_horarios(pid: str) -> str:
+    if fila["config"]["horarios_paginas"].get(pid):
+        return "proprio"
+    return "aprendido" if _horario_aprendido(pid) else "padrao"
+
+
+def _horarios_uso(pid: str) -> dict:
+    """Which posting times the Page uses and why (shown under Rodízio e horários)."""
+    cfg, fonte = fila["config"], _fonte_horarios(pid)
+    ap = _radar_pg["aprendidos"].get(pid) or {}
+    if fonte == "proprio":
+        return {"lista": cfg["horarios_paginas"][pid], "fonte": fonte, "motivo": "horários próprios da Página"}
+    if fonte == "aprendido":
+        return {"lista": ap["horarios"], "fonte": fonte, "motivo": ap.get("motivo", "")}
+    ativo = (cfg.get("horario_aprendido") or {}).get("ativo")
+    return {"lista": cfg["horarios_padrao"], "fonte": fonte,
+            "motivo": "horário aprendido desligado" if not ativo else ap.get("motivo") or "sem inéditos medidos no radar"}
+
+
+# ── Item 2: a new Page's ramp ──
+def _rid_da_pagina(S: dict, pid: str) -> str | None:
+    return next((r for r, p in roleta.casar_paginas(S, contas().get("paginas", [])).items() if p == pid), None)
+
+
+def _primeiro_dia(p: dict):
+    """A Roleta Page's first posting day: primeiroDia (written since 27/11/2026), else the day after criadaEm."""
+    try:
+        if p.get("primeiroDia"):
+            return datetime.fromisoformat(str(p["primeiroDia"])[:10]).date()
+        if p.get("criadaEm"):
+            return datetime.fromisoformat(str(p["criadaEm"])[:10]).date() + timedelta(days=1)
+    except ValueError:
+        pass
+    return None
+
+
+def _rampa(pid: str, dia: datetime, S: dict | None = None, rid: str | None = None) -> int | None:
+    """27/11/2026 (item 2): the most videos a new Page posts on that Roleta day (rampa[0] on its first day, rampa[1]
+    on the second...), None when the ramp does not apply: its normal quota then. A Page graduates early when one of its
+    new videos made rampa_formatura_views (radar). Restriction is the costliest thing in the operation; a Page that
+    posts 3 videos from day one looks like a bot."""
+    cfg = fila["config"]
+    rampa = [int(x) for x in (cfg.get("rampa") or [])]
+    if not cfg.get("rampa_pagina_nova") or not rampa or pid in (cfg.get("sem_rampa") or []):
+        return None
+    if S is None:
+        S = roleta_dados()
+    if not S:
+        return None
+    if rid is None:
+        rid = _rid_da_pagina(S, pid)
+    inicio = _primeiro_dia((S.get("paginas") or {}).get(rid) or {})
+    if not inicio:
+        return None
+    idade = max(0, (dia.date() - inicio).days)
+    if idade >= len(rampa) or pid in _radar_pg["formadas"]:
+        return None
+    return rampa[idade]
+
+
+def _cota_total(pid: str, dia: datetime) -> int:
+    """Videos a Page can have in a Roleta day for the bulk actions: VAGAS_REPOSTAGEM, or less on a new Page's ramp."""
+    lim = _rampa(pid, dia)
+    return VAGAS_REPOSTAGEM if lim is None else min(VAGAS_REPOSTAGEM, lim)
+
+
+# ── Item 13: one copy per Page a day ──
+def _copia_de(nome: str) -> str | None:
+    m = COPIA_RE.search(nome or "")
+    return f"copy {int(m.group(1))}" if m else None
+
+
+def _criativo(copia: str) -> str:
+    """Copies the radar knows as the same creative count as one (as in _avisos_dia)."""
+    radar = sys.modules.get("radar")
+    criativos = ((getattr(radar, "estado", None) or {}).get("config") or {}).get("criativos") or {}
+    return (criativos.get(copia) or {}).get("nome") or copia
+
+
+def _pagina_repostagem(pid: str, S: dict | None = None) -> bool:
+    S = S if S is not None else roleta_dados()
+    rid = _rid_da_pagina(S, pid) if S else None
+    return bool(rid) and roleta.repostagem(S["paginas"].get(rid))
+
+
+def _copia_do_dia_conflito(pid: str, dia: datetime, nome: str, ignorar: dict | None = None) -> str | None:
+    """27/11/2026 (item 13): the Phase rule "uma copy por Página por dia" (Regras/Fases.md) used to be only a warning
+    (_avisos_dia). The other copy the Page already has that Roleta day, when this video is a different one. The
+    Repostagem Pages run 2 copies a day on purpose and never repeat one (copia_ja_na_pagina): the caller leaves them out."""
+    if not fila["config"].get("uma_copy_por_dia"):
+        return None
+    copia = _copia_de(nome)
+    if not copia:
+        return None
+    meu = _criativo(copia)
+    for i in _no_dia(pid, dia):
+        if i is ignorar or i.get("repost_de"):
+            continue
+        outra = _copia_de(i["nome"])
+        if outra and _criativo(outra) != meu:
+            return outra
+    return None
+
+
+# ── Items 4, 7 and 12 together: a Page that takes no new videos ──
+def _sem_ineditos(pid: str) -> str | None:
+    """Why the automatic placement gives this Page no new video (None: it takes them)."""
+    cfg = fila["config"]
+    if pid in (cfg.get("sem_acesso") or {}):
+        return "sem acesso"
+    if cfg.get("pagina_morta") and pid in fila.get("paginas_mortas", {}):
+        return "Pagina morta"
+    if cfg.get("exigir_dm") and not (cfg.get("dm_conferida") or {}).get(pid):
+        return "DM nao conferida"
+    return None
+
+
+def _travas_manuais(item: dict) -> list[str]:
+    """Rules a manual scheduling asks about before going (items 3 and 13). Caller holds `lock`."""
+    out, pids = [], _pids(item)
+    if fila["config"].get("md5_entre_paginas") == "bloquear" and not item.get("repost_de") and \
+            (outras := _md5_conflito(item, pids)):
+        out.append(f"O mesmo MP4 ja esta (ou ja foi) em {_nomes_paginas(outras)}: precisa de um video regerado.")
+    if fila["config"].get("uma_copy_por_dia"):
+        dia = dia_da_roleta(item.get("quando") or time.time())
+        S = roleta_dados()
+        for pid in sorted(pids):
+            if not _pagina_repostagem(pid, S) and (outra := _copia_do_dia_conflito(pid, dia, item["nome"], ignorar=item)):
+                out.append(f"Uma copy por Pagina por dia: {_nomes_paginas([pid])} ja tem a {outra} nesse dia e este "
+                           f"video e a {_copia_de(item['nome'])}.")
+    return out
+
+
+# ── Item 16: real variation in the times ──
+def _variar(item: dict, pid: str, t: int, agora: float | None = None) -> int:
+    """27/11/2026: the minutes came from a hash (_horario), so 15 Pages of one app posted at 11h, 14h and 17h plus a
+    few minutes every day. Now each video draws +-variacao_min once (random, kept in the item as variacao_s, so a
+    placed video does not move at every pass) over its automatic time. The drawn time only stands if it keeps the rules:
+    inside the Roleta day's window (11h to 6h), 15 min from now, INTERVALO_PAGINA_S from the Page's other videos,
+    ENVIO_INTERVALO_S from any other video and never on the hour; else half of it, else the time as it was.
+    Caller holds `lock`."""
+    v = int(fila["config"].get("variacao_min") or 0)
+    if not v or not t:
+        return t
+    agora = agora or time.time()
+    if "variacao_s" not in item:
+        item["variacao_s"] = random.randint(-v * 60, v * 60)
+    var = int(item["variacao_s"])
+    dia = dia_da_roleta(t)
+    de, ate = _janela(dia)
+    lim = min(ate, _limite(dia))
+    perto = [o["quando"] for o in _da_pagina(pid, de - INTERVALO_PAGINA_S, ate + INTERVALO_PAGINA_S)
+             if o is not item and o["status"] != "erro"] + [
+        r["em"] for o in fila["itens"] if o is not item for d, r in o.get("resultados", {}).items()
+        if d.partition(":")[2] == pid and r.get("estado") == "ok"]
+    outros = [o["quando"] for o in fila["itens"] if o is not item and o.get("quando")
+              and o["status"] in ("rascunho", "agendado")]
+    for d in (var, int(var / 2), 0):
+        c = (int(t + d) // 60) * 60
+        if time.localtime(c).tm_min == 0:
+            c += 2 * 60
+        if (de <= c <= lim and c >= agora + 15 * 60 and all(abs(c - o) >= INTERVALO_PAGINA_S for o in perto)
+                and all(abs(c - o) >= ENVIO_INTERVALO_S for o in outros)):
+            return c
+    return t
+
+
+# ── Item 5: an empty slot takes a ready draft ──
+TRAVA_VESPERA_H = 12  # repostagem.TRAVAR_AMANHA_H: the next day locks at noon
+_vagas_vazias = {"ultima": 0.0}
+
+
+def _copia_ja_teve(pid: str, nome: str, dia: datetime | None = None) -> bool:
+    """The Page already had this copy. With `dia` (a Phase Page), the copy of that day itself does not count: there the
+    rule is the opposite, one copy for all the day's videos (_copia_do_dia_conflito)."""
+    copia = _copia_de(nome)
+    if not copia:
+        return False
+    if dia is not None and copia in {_copia_de(i["nome"]) for i in _no_dia(pid, dia)}:
+        return False
+    rep = _rep()
+    if rep:
+        return rep.copia_ja_na_pagina(pid, nome)
+    return any(i["status"] != "erro" and pid in _pids(i) and _copia_de(i["nome"]) == copia for i in fila["itens"])
+
+
+def _preencher_vagas_vazias(agora: float | None = None) -> int:
+    """27/11/2026 (item 5, the middle way the analysis suggested): from noon, once tomorrow's Roleta is locked, a
+    new-video slot of tomorrow whose avatar of the day has no video in the queue at all takes, when it is less than
+    vaga_vazia_antecedencia_h away, the oldest ready draft without a Page of the same language whose copy the Page never
+    had, that passes the same-MP4, one-copy-a-day and dead-Page rules. It changes the Roleta's "one avatar per Page a
+    day" only for a slot that would stay empty. The draft stays a draft (origem_vaga "rascunho_pronto", off the Roleta's
+    moves): nothing is scheduled by itself. The Repostagem is only read for its number of new-video slots."""
+    cfg = fila["config"]
+    if not cfg.get("vaga_vazia_rascunho"):
+        return 0
+    agora = agora or time.time()
+    if agora - _vagas_vazias["ultima"] < 600:
+        return 0
+    _vagas_vazias["ultima"] = agora
+    if FIM_DO_DIA_H <= datetime.fromtimestamp(agora).hour < TRAVA_VESPERA_H:
+        return 0  # the day that just started is on; tomorrow's is not locked yet
+    S = roleta_dados()
+    dia = _dias_postagem(agora)[0]
+    data = dia.date().isoformat()
+    if not S or not ((S.get("dias") or {}).get(data) or {}).get("paginas"):
+        return 0
+    antecedencia = float(cfg.get("vaga_vazia_antecedencia_h") or 0) * 3600
+    rep, feitos = _rep(), []
+    paginas_c = contas().get("paginas", [])
+    with lock:
+        prontos = sorted((i for i in fila["itens"] if i["status"] == "rascunho" and not i["destinos"]
+                          and not i.get("repost_de") and (i.get("info") or {}).get("w") and not i.get("erro")),
+                         key=lambda i: i["id"])
+        for lang in IDIOMAS:
+            if not prontos:
+                break
+            casadas = roleta.casar_paginas(S, paginas_c, idioma=lang)
+            plano = roleta.plano(S, data, idioma=lang)
+            for rid, pid in casadas.items():
+                p_r = S["paginas"].get(rid) or {}
+                pag = _pagina(pid)
+                if not pag or p_r.get("pausada") or roleta.idioma_de(p_r) != lang or _sem_ineditos(pid):
+                    continue
+                meus = {roleta.numero_avatar(S, a) for a in plano.get(rid, []) if a}
+                if roleta.repostagem(p_r):
+                    cota = rep.ineditos_do_dia(rid, data) if rep else 2
+                else:
+                    cota = COTA_FASE.get(p_r.get("fase"), COTA_PADRAO)[1]
+                no_dia = _no_dia(pid, dia)
+                ineditos = [i for i in no_dia if not i.get("repost_de")]
+                # a video of the day's avatar still waiting without a Page is not an empty slot (it may be placed yet)
+                pendentes = [i for i in fila["itens"] if i["status"] in ("preparando", "rascunho") and not i["destinos"]
+                             and _avatar(i["nome"]) in meus and _idioma(i.get("idioma")) == lang]
+                vazias = cota - len(ineditos) - len(pendentes)
+                lim = _rampa(pid, dia, S, rid)
+                if lim is not None:
+                    vazias = min(vazias, lim - len(no_dia))
+                for _ in range(max(0, vazias)):
+                    t = _vaga_no_dia(pid, dia, agora)
+                    if not t or t - agora > antecedencia:
+                        break
+                    fases = not roleta.repostagem(p_r)
+                    i = next((i for i in prontos if _idioma(i.get("idioma")) == lang
+                              and not _copia_ja_teve(pid, i["nome"], dia if fases else None)
+                              and not _md5_bloqueia(i, {pid})
+                              and not (fases and _copia_do_dia_conflito(pid, dia, i["nome"]))), None)
+                    if not i:
+                        break
+                    prontos.remove(i)
+                    i.update(destinos=_destinos_drive(pag), idioma=_idioma(pag.get("idioma")), auto=False,
+                             origem_vaga="rascunho_pronto",
+                             motivo=f"vaga vazia de {data[8:]}/{data[5:7]}: o avatar do dia nao tinha video")
+                    i["quando"] = _variar(i, pid, t, agora)
+                    feitos.append(f"{i['nome']} → {pag['nome'].strip()} {_quando_txt(i['quando'])}")
+        if feitos:
+            _salvar()
+    if feitos:
+        _log(f"Vaga vazia: {len(feitos)} rascunho(s) pronto(s) foram para vagas que ficariam vazias (continuam rascunho): "
+             + "; ".join(feitos[:6]))
+    return len(feitos)
+
+
+# ── Item 11: the noon rehearsal of "Agendar sugeridos" ──
+ENSAIO_HORA = 12       # the next day locks at noon
+ENSAIO_GUARDA = 14     # rehearsal files kept
+_ensaio = {"checado": 0.0}
+
+
+def _ensaio_arquivo(data: str) -> Path:
+    return DIR / f"ensaio_{data}.json"
+
+
+def ensaiar(agora: float | None = None) -> dict:
+    """What "Agendar sugeridos" would schedule for tomorrow, without scheduling anything: the same code (_sugeridos)
+    runs on a copy of the queue, which is then put back. Written to ensaio_<day>.json (Page, time, video, reason)."""
+    agora = agora or time.time()
+    dia = _dias_postagem(agora)[0]
+    data, (de, ate) = dia.date().isoformat(), _janela(dia)
+    with lock:
+        guardados, padrao = fila["itens"], list(fila["config"].get("destinos_padrao") or [])
+        fila["itens"] = copy.deepcopy(guardados)
+        try:
+            lista, cont = _sugeridos(None, "", agora)
+        finally:
+            fila["itens"], fila["config"]["destinos_padrao"] = guardados, padrao
+    previstos = []
+    for f in lista:
+        it = f["item"]
+        if not (de <= it["quando"] < ate):
+            continue
+        pid = it["destinos"][0].partition(":")[2]
+        previstos.append({"item": it["id"], "video": it["nome"], "pagina_id": pid, "pagina": _nomes_paginas([pid]),
+                          "destinos": it["destinos"], "quando": it["quando"], "horario": _quando_txt(it["quando"]),
+                          "motivo": f["motivo"]})
+    previstos.sort(key=lambda x: x["quando"])
+    dados = _load(_ensaio_arquivo(data), {})
+    dados.update(data=data, feito_em=int(agora), previstos=previstos, fora_do_dia=len(lista) - len(previstos),
+                 contagem=cont)
+    _write(_ensaio_arquivo(data), dados)
+    return dados
+
+
+def comparar_ensaio(data: str, agora: float | None = None) -> dict | None:
+    """The day after the rehearsal (once that day has started): what was really scheduled for it, against what the
+    rehearsal said. A hit is the same video on the same Page; the % is over the rehearsal's videos. Written in the
+    same file, once."""
+    f = _ensaio_arquivo(data)
+    dados = _load(f, None) if f.exists() else None
+    agora = agora or time.time()
+    if not dados or dados.get("comparacao"):
+        return None
+    de, ate = _janela(datetime.fromisoformat(data))
+    if agora < de:
+        return None
+    with lock:
+        reais = {i["id"]: i for i in fila["itens"] if i.get("quando") and de <= i["quando"] < ate
+                 and (i["status"] in ("agendado", "postado") or i["resultados"])}
+        previstos = dados.get("previstos") or []
+        detalhes, acertos = [], 0
+        for p in previstos:
+            r = reais.get(p["item"])
+            certo = bool(r) and p["pagina_id"] in _pids(r)
+            acertos += certo
+            detalhes.append({"item": p["item"], "video": p["video"], "pagina": p["pagina"], "acertou": certo,
+                             "agendado": bool(r), "diferenca_min": round((r["quando"] - p["quando"]) / 60) if certo else None})
+        ids = {p["item"] for p in previstos}
+        fora = [{"item": i["id"], "video": i["nome"], "pagina": _nomes_paginas(sorted(_pids(i))),
+                 "horario": _quando_txt(i["quando"])} for iid, i in reais.items() if iid not in ids]
+    dados["comparacao"] = {"em": int(agora), "previstos": len(previstos), "acertos": acertos,
+                           "pct": round(100 * acertos / len(previstos)) if previstos else None,
+                           "agendados": len(reais), "fora_do_ensaio": fora, "detalhes": detalhes}
+    _write(f, dados)
+    return dados["comparacao"]
+
+
+def _ensaio_diario() -> None:
+    """Worker step: from noon, once a day, compare today's rehearsal and rehearse tomorrow."""
+    if not fila["config"].get("ensaio_diario", True):
+        return
+    agora = time.time()
+    if agora - _ensaio["checado"] < 600 or datetime.fromtimestamp(agora).hour < ENSAIO_HORA:
+        return
+    _ensaio["checado"] = agora
+    if comp := comparar_ensaio(dia_da_roleta(agora).date().isoformat(), agora):
+        _log(f"Ensaio de hoje: {comp['acertos']} de {comp['previstos']} batem com o que foi agendado"
+             + (f" ({comp['pct']}%)" if comp["pct"] is not None else "") + f"; {len(comp['fora_do_ensaio'])} fora do ensaio.")
+    amanha = _dias_postagem(agora)[0].date().isoformat()
+    if _ensaio_arquivo(amanha).exists():
+        return
+    d = ensaiar(agora)
+    _log(f"Ensaio de {amanha[8:]}/{amanha[5:7]}: {len(d['previstos'])} video(s) seriam agendados por \"Agendar "
+         "sugeridos\" (nada foi agendado).")
+    for velho in sorted(DIR.glob("ensaio_*.json"))[:-ENSAIO_GUARDA]:
+        velho.unlink(missing_ok=True)
+
+
+def ensaios() -> dict:
+    """GET /api/postagem/ensaio: the latest rehearsals, newest first."""
+    arquivos = sorted(DIR.glob("ensaio_*.json"), reverse=True)[:7]
+    return {"ligado": bool(fila["config"].get("ensaio_diario", True)), "hora": ENSAIO_HORA,
+            "ensaios": [d for f in arquivos if (d := _load(f, None))]}
+
+
+# ── Item 7: DM checked ──
+def dm_conferida(body: dict) -> str:
+    """{"pagina": id, "conferida": true|false}: the day the Page's "comment to get a message" automation was checked
+    by hand (Meta does not let the Graph API read it). With exigir_dm, a Page without it gets no new videos."""
+    pid = str(body.get("pagina") or "")
+    p = _pagina(pid)
+    if not p:
+        raise Recusa("Pagina nao encontrada.")
+    with lock:
+        reg = fila["config"].setdefault("dm_conferida", {})
+        if body.get("conferida", True):
+            reg[pid] = datetime.now().date().isoformat()
+            msg = f"DM de {p['nome'].strip()} conferida em {datetime.now():%d/%m}."
+        else:
+            reg.pop(pid, None)
+            msg = f"DM de {p['nome'].strip()} desmarcada."
+        _salvar()
+    wake.set()
+    return msg
+
+
+def _paginas_info() -> dict:
+    """Page id -> its marks for the panel: no access, dead, stopped by uncertain sends, ramp, DM, times in use."""
+    cfg = fila["config"]
+    S, paginas = roleta_dados(), contas().get("paginas", [])
+    rid_de = {pid: rid for rid, pid in roleta.casar_paginas(S, paginas).items()} if S else {}
+    dia, hoje = _dias_postagem()[0], dia_da_roleta().date().isoformat()
+    bloq = cfg.get("perfis_bloqueados") or {}
+    out = {}
+    for p in paginas:
+        pid = p["id"]
+        info = {"horarios": _horarios_uso(pid), "dm": (cfg.get("dm_conferida") or {}).get(pid)}
+        if s := (cfg.get("sem_acesso") or {}).get(pid):
+            info["sem_acesso"] = s
+        if cfg.get("pagina_morta") and (m := fila.get("paginas_mortas", {}).get(pid)):
+            info["morta"] = m
+        if n := _travada_incertos(pid, hoje):
+            info["travada"] = n
+        if S and (lim := _rampa(pid, dia, S, rid_de.get(pid))) is not None:
+            info["rampa"] = {"limite": lim, "dia": dia.date().isoformat()}
+        if p.get("perfil_id") in bloq:
+            info["perfil_bloqueado"] = bloq[p["perfil_id"]].get("nome") or p["perfil_id"]
+        out[pid] = info
+    return out
 
 
 # ─── Actions from the page ──────────────────────────────────
@@ -2491,15 +3619,21 @@ def salvar(body: dict) -> str:
     return "Salvo."
 
 
-def _agendar(item: dict) -> None:
+def _agendar(item: dict, confirmar: bool = False) -> None:
     if item["status"] == "preparando":
         raise Recusa("Espere o video terminar de ser conferido.")
     if item.get("erro") and not item["info"].get("w"):
         raise Recusa(item["erro"])
     if not item["destinos"]:
         raise Recusa("Marque pelo menos um destino.")
+    if not confirmar and (travas := _travas_manuais(item)):
+        # 27/11/2026 (items 3 and 13): the page asks, and "confirmar" overrules; a bulk action cannot, so it skips it
+        raise Confirmar(" ".join(travas) + " Quer agendar mesmo assim?")
     item["resultados"] = {d: r for d, r in item["resultados"].items() if r["estado"] != "erro"}  # retry the failed
     if not _restantes(item):
+        if _tem_incerto(item):
+            raise Recusa("Envio incerto: a Meta pode ter publicado. Use \"Reenviar mesmo assim\" (confere na Pagina "
+                         "antes) ou \"Marcar como postado\".")
         raise Recusa("Esse video ja foi para todos os destinos marcados.")
     item["status"] = "agendado"
     fila["config"]["destinos_padrao"] = list(item["destinos"])
@@ -2516,7 +3650,11 @@ def agendar(body: dict) -> str:
     with lock:
         item = _editavel(body)
         _aplicar(item, body)
-        _agendar(item)
+        try:
+            _agendar(item, confirmar=bool(body.get("confirmar")))
+        except Confirmar:
+            _salvar()  # the edits stay; only the scheduling waits for the confirmation
+            raise
         _salvar()
         q, dests = item["quando"], _restantes(item)
     threading.Thread(target=_sincronizar_nuvem, kwargs={"forcar": True}, daemon=True).start()
@@ -2562,8 +3700,8 @@ def destinos_lote(body: dict) -> str:
 
 def _dentro_da_regra(pid: str, t: int, ignorar: int | None = None) -> int | None:
     """16/11/2026: the first time from t on that is INTERVALO_PAGINA_S away from every other video of the Page (posted,
-    scheduled or draft with a time) and not after HORA_LIMITE_H of its day; None when that day has no such time."""
-    dia = datetime.fromtimestamp(t).replace(hour=0, minute=0, second=0, microsecond=0)
+    scheduled or draft with a time) and not after HORA_LIMITE_H of its Roleta day; None when that day has no such time."""
+    dia = dia_da_roleta(t)
     de, ate = _janela(dia)
     lim = min(ate, _limite(dia))
     perto = [i["quando"] for i in _da_pagina(pid, de - INTERVALO_PAGINA_S, ate + INTERVALO_PAGINA_S)
@@ -2610,7 +3748,7 @@ def lote(body: dict) -> str:
         raise Recusa("Escolha um horario no futuro para o primeiro.")
     if passo < 15 * 60:
         raise Recusa("Deixe pelo menos 15 minutos entre um video e outro.")
-    feitos, pulados, vez, fora_regra = [], 0, {}, 0
+    feitos, pulados, vez, fora_regra, confirmar = [], 0, {}, 0, 0
     with lock:
         for item in sorted((i for i in fila["itens"] if i["status"] == "rascunho" and da_pagina(i)), key=lambda i: i["id"]):
             pg = item["destinos"][0].partition(":")[2] if item["destinos"] else ""
@@ -2625,17 +3763,22 @@ def lote(body: dict) -> str:
             if not item["destinos"] or quando > time.time() + MAX_FUTURO_S:
                 pulados += 1
                 continue
-            # 16/11/2026: 3h de todo vídeo da Página (inclusive os já postados) e nunca depois das 10h; antes o lote só
-            # espaçava os vídeos dele e pôs 01h19 a 1h de um vídeo das 00h22
+            # 16/11/2026: 3h de todo vídeo da Página (inclusive os já postados) e nunca depois do limite do dia (desde
+            # 19/11, 6h da manhã seguinte); antes o lote só espaçava os vídeos dele e pôs 01h19 a 1h de um vídeo das 00h22
             ajustado = _espalhado(pg, int(quando), ignorar=item["id"])
-            dia_aj = datetime.fromtimestamp(ajustado).replace(hour=0, minute=0, second=0, microsecond=0) if ajustado else None
-            if not ajustado or (pg and len([x for x in _no_dia(pg, dia_aj) if x["id"] != item["id"]]) >= VAGAS_REPOSTAGEM):
-                fora_regra += 1  # sem horário até as 10h, ou a Página já tem os 3 vídeos do dia
+            dia_aj = dia_da_roleta(ajustado) if ajustado else None
+            # 27/11/2026: a new Page's ramp (_cota_total) counts here too
+            if not ajustado or (pg and len([x for x in _no_dia(pg, dia_aj) if x["id"] != item["id"]]) >= _cota_total(pg, dia_aj)):
+                fora_regra += 1  # sem horário até o limite do dia, ou a Página já tem os 3 vídeos do dia
                 continue
             quando = ajustado
+            antes_q = item["quando"]
             item["quando"] = int(quando)
             try:
                 _agendar(item)
+            except Confirmar:
+                item["quando"], confirmar = antes_q, confirmar + 1
+                continue
             except Recusa:
                 pulados += 1
                 continue
@@ -2643,8 +3786,9 @@ def lote(body: dict) -> str:
         _salvar()
     threading.Thread(target=_sincronizar_nuvem, kwargs={"forcar": True}, daemon=True).start()
     wake.set()
-    regra = (f" {fora_regra} ficaram em rascunho: a Pagina ja tem 3 videos no dia ou nao tem horario com 3h dos "
-             f"outros videos ate as {HORA_LIMITE_H}h." if fora_regra else "")
+    regra = (f" {fora_regra} ficaram em rascunho: a Pagina ja tem 3 videos no dia (ou o limite da Pagina nova) ou nao "
+             f"tem horario com 3h dos outros videos entre as {FIM_DO_DIA_H}h e as {HORA_LIMITE_H}h da manha seguinte."
+             if fora_regra else "") + _txt_confirmar(confirmar)
     if not feitos:
         raise Recusa("Nenhum video agendado: escolha a Pagina deles primeiro." + regra)
     feitos.sort()
@@ -2704,60 +3848,92 @@ def paginas_config(body: dict) -> str:
     return f"Salvo: {len(rodizio)} Pagina(s) no rodizio, horario padrao {', '.join(padrao)}."
 
 
+def _sugeridos(ids, pid: str, agora: float) -> tuple[list[dict], dict]:
+    """The core of "Agendar sugeridos" (27/11/2026: split out so the noon rehearsal runs the very same code on a copy of
+    the queue). Caller holds `lock`; schedules for real. Returns ([{item, motivo}], counts)."""
+    feitos, cont = [], {"sem_pagina": 0, "repost_vencido": 0, "sem_vaga": 0, "confirmar": 0}
+    for item in sorted((i for i in fila["itens"] if i["status"] == "rascunho"), key=lambda i: i["id"]):
+        if ids is not None and item["id"] not in ids or ids is None and pid and \
+                not any(d.partition(":")[2] == pid for d in item["destinos"]):
+            continue
+        if not item["destinos"]:
+            cont["sem_pagina"] += 1
+            continue
+        motivo = _motivo_sugerido(item)
+        if not item["quando"] or item["quando"] < agora + 60:
+            if item.get("repost_de"):
+                cont["repost_vencido"] += 1  # a repost belongs to its day's plan: one whose day went by is not moved
+                continue
+            lugar = item.get("auto") and _lugar_auto(item["nome"])
+            if lugar:
+                item["destinos"], item["quando"] = _destinos_drive(lugar[0]), lugar[1]
+                motivo = "o horario tinha passado: nova vaga do avatar na Roleta"
+            else:
+                item["quando"] = _vaga_dentro_das_regras(item["destinos"][0].partition(":")[2], agora)
+                motivo = "sem horario (ou ja passou): proxima vaga da Pagina dentro das regras"
+        try:
+            if not item["quando"]:
+                raise Recusa("sem horario livre")
+            # 16/11/2026: no ritmo de envio do painel (ENVIO_INTERVALO_S) e na regra da Página (3h, até as 10h)
+            espalhado = _espalhado(item["destinos"][0].partition(":")[2], item["quando"], ignorar=item["id"])
+            if not espalhado:
+                raise Recusa("sem horario livre")
+            item["quando"] = espalhado
+            _agendar(item)
+        except Confirmar:
+            cont["confirmar"] += 1
+            continue
+        except Recusa:
+            cont["sem_vaga"] += 1
+            continue
+        feitos.append({"item": item, "motivo": motivo})
+    return feitos, cont
+
+
+def _motivo_sugerido(item: dict) -> str:
+    """Why the rehearsal would schedule this draft (read before anything changes it)."""
+    if item.get("origem_vaga") == "rascunho_pronto":
+        return item.get("motivo") or "vaga vazia: rascunho pronto"
+    if item.get("repost_de"):
+        return item.get("motivo") or "repost do plano da Repostagem"
+    if item.get("auto"):
+        n = _avatar(item["nome"])
+        return f"horario sugerido pela Roleta (Avatar {n} nessa Pagina no dia)" if n else "horario sugerido pelo rodizio"
+    return "horario escolhido a mao no rascunho"
+
+
+def _txt_confirmar(n: int) -> str:
+    return (f" {n} pedem confirmacao (o mesmo MP4 em outra Pagina ou outra copy na Pagina no dia): agende um por um."
+            if n else "")
+
+
 def agendar_sugeridos(body: dict) -> str:
     """Schedule drafts at their own time; one without a time (or with one already gone) gets the next free
     time of its Page. Takes the ticked ones ("ids"), else every draft (of "pagina" when given)."""
     _sem_bloqueio()
     ids, pid, agora = body.get("ids"), str(body.get("pagina") or ""), time.time()
-    feitos, sem_pagina, repost_vencido, sem_vaga = [], 0, 0, 0
     with lock:
-        for item in sorted((i for i in fila["itens"] if i["status"] == "rascunho"), key=lambda i: i["id"]):
-            if ids is not None and item["id"] not in ids or ids is None and pid and \
-                    not any(d.partition(":")[2] == pid for d in item["destinos"]):
-                continue
-            if not item["destinos"]:
-                sem_pagina += 1
-                continue
-            if not item["quando"] or item["quando"] < agora + 60:
-                if item.get("repost_de"):
-                    repost_vencido += 1  # a repost belongs to its day's plan: one whose day went by is not moved
-                    continue
-                lugar = item.get("auto") and _lugar_auto(item["nome"])
-                if lugar:
-                    item["destinos"], item["quando"] = _destinos_drive(lugar[0]), lugar[1]
-                else:
-                    item["quando"] = _vaga_dentro_das_regras(item["destinos"][0].partition(":")[2], agora)
-            try:
-                if not item["quando"]:
-                    raise Recusa("sem horario livre")
-                # 16/11/2026: no ritmo de envio do painel (ENVIO_INTERVALO_S) e na regra da Página (3h, até as 10h)
-                espalhado = _espalhado(item["destinos"][0].partition(":")[2], item["quando"], ignorar=item["id"])
-                if not espalhado:
-                    raise Recusa("sem horario livre")
-                item["quando"] = espalhado
-                _agendar(item)
-            except Recusa:
-                sem_vaga += 1
-                continue
-            feitos.append(item["quando"])
+        lista, cont = _sugeridos(ids, pid, agora)
         _salvar()
+    feitos = sorted(f["item"]["quando"] for f in lista)
     threading.Thread(target=_sincronizar_nuvem, kwargs={"forcar": True}, daemon=True).start()
     wake.set()
-    fora = (f" {sem_pagina} sem Pagina ficaram de fora." if sem_pagina else "") + \
-           (f" {repost_vencido} repost(s) de um dia que ja passou ficaram em rascunho." if repost_vencido else "") + \
-           (f" {sem_vaga} sem vaga dentro das regras ficaram em rascunho." if sem_vaga else "")
+    fora = (f" {cont['sem_pagina']} sem Pagina ficaram de fora." if cont["sem_pagina"] else "") + \
+           (f" {cont['repost_vencido']} repost(s) de um dia que ja passou ficaram em rascunho." if cont["repost_vencido"] else "") + \
+           (f" {cont['sem_vaga']} sem vaga dentro das regras ficaram em rascunho." if cont["sem_vaga"] else "") + \
+           _txt_confirmar(cont["confirmar"])
     if not feitos:
         raise Recusa("Nenhum video agendado." + fora)
-    feitos.sort()
     return (f"{len(feitos)} video(s) agendado(s) nos horarios sugeridos, de {_quando_txt(feitos[0])} "
             f"a {_quando_txt(feitos[-1])}." + fora + _ritmo_txt())
 
 
 def _vaga_dentro_das_regras(pid: str, agora: float) -> int | None:
     """For a draft whose suggested time is gone and that the panel did not place itself: the posting day, if the Page
-    has fewer than 3 videos there, at a time 3h away from its other posts and up to 10:00 (never a later day)."""
+    has fewer than 3 videos there, at a time 3h away from its other posts and up to 6h of the next morning (never a
+    later day)."""
     for dia in _dias_postagem(agora):
-        if len(_no_dia(pid, dia)) < VAGAS_REPOSTAGEM and (t := _vaga_no_dia(pid, dia, agora)):
+        if len(_no_dia(pid, dia)) < _cota_total(pid, dia) and (t := _vaga_no_dia(pid, dia, agora)):
             return t
     return None
 
@@ -2984,6 +4160,11 @@ def _avisos_dia() -> dict[int, list[str]]:
             for i, c in lista:
                 if c == criativo and i["status"] in ativos and texto not in out.get(i["id"], []):
                     out.setdefault(i["id"], []).append(texto)
+    if fila["config"].get("md5_entre_paginas"):  # 27/11/2026 (item 3)
+        for i in fila["itens"]:
+            if i["status"] in ativos and i["destinos"] and not i.get("repost_de") and (outras := _md5_conflito(i, _pids(i))):
+                out.setdefault(i["id"], []).append(f"O mesmo MP4 já está (ou já foi) em {_nomes_paginas(outras)}: a Meta "
+                                                   "trata como conteúdo repetido. Precisa de um vídeo regerado.")
     return out
 
 
@@ -3006,6 +4187,8 @@ def estado() -> dict:
                 "avatares_fotos_es": list(_mapa_fotos_avatares("es")),
                 "avatares_fotos_por_idioma": {lang: list(_mapa_fotos_avatares(lang)) for lang in IDIOMAS},
                 "avatares_idiomas": _mapa_idiomas_avatares(),
+                # 27/11/2026: marks of each Page (no access, dead, uncertain sends, ramp, DM, times) for the panel
+                "paginas_info": _paginas_info(),
                 "entrada": str(ENTRADA), "drive": drive, "log": fila["log"][-30:]}
 
 
@@ -3014,7 +4197,7 @@ ACOES = {"conectar": conectar, "desconectar": desconectar, "remover-perfil": rem
          "destinos-lote": destinos_lote, "paginas-config": paginas_config, "agendar-sugeridos": agendar_sugeridos,
          "atualizar-paginas": atualizar_paginas, "avatares": avatares,
          "cancelar": cancelar, "reagendar": reagendar, "remover": remover, "importar": importar, "config": configurar, "drive": configurar_drive,
-         "abrir-pasta": abrir_pasta}
+         "abrir-pasta": abrir_pasta, "incerto": incerto, "dm-conferida": dm_conferida}
 
 
 # ─── HTTP (called by painel.py's Handler) ───────────────────
@@ -3027,6 +4210,8 @@ def get(h, path: str) -> None:
         return h.send_json(lista_kakashi())
     if path == "/api/postagem/roleta-db":
         return h.send_json(roleta_db())
+    if path == "/api/postagem/ensaio":
+        return h.send_json(ensaios())
     if path == "/postagem-roleta":
         return h.send_file(Path(__file__).with_name("roleta.html"), "text/html; charset=utf-8")
     if path.startswith("/postagem-foto-pagina/"):
@@ -3087,6 +4272,8 @@ def post(h, path: str) -> None:
             return h.send_json({"ok": False, "msg": str(e)}, 400)
     try:
         return h.send_json({"ok": True, "msg": acao(body)})
+    except Confirmar as e:  # 27/11/2026: the page asks and sends it again with "confirmar": true
+        return h.send_json({"ok": False, "confirmar": True, "msg": str(e)}, 409)
     except Recusa as e:
         return h.send_json({"ok": False, "msg": str(e)}, 400)
     except GraphError as e:
