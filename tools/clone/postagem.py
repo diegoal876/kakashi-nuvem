@@ -33,6 +33,7 @@ from statistics import median
 from urllib.parse import unquote, urlencode
 
 import idiomas
+import persistencia
 import roleta
 from idiomas import IDIOMAS
 
@@ -83,21 +84,159 @@ class GraphError(RuntimeError):
 # ─── Storage ────────────────────────────────────────────────
 
 
+# 27/11/2026 (docs/analises/zerum-x-kakashi-contingencias.md, item 0): every state file (fila, contas, roleta, radar,
+# repostagem, vendas001) goes through persistencia.py: .tmp + fsync + os.replace, with a .bak of the previous file. A
+# broken file comes back from the .bak (the broken one is kept as .corrompido). When neither opens, the file is never
+# started empty and written over: it enters protected mode (ESTADO_PROTEGIDO, no writes to it, a Discord alert) and the
+# user decides (fix it by hand and restart the panel, or liberar_protecao() to start it empty, keeping the bad copy).
+# The .bak is refreshed at most every BAK_INTERVALO_S per file: radar.json is ~5 MB and saved many times per collection,
+# and copying it each time doubled the disk writes. The .bak is only read when the main file is broken, which the fsync
+# + atomic replace already make rare, so a .bak up to 10 min old is enough.
+BAK_INTERVALO_S = 600
+LOG_MAX = 500  # lines kept in fila["log"] (40 until 27/11/2026; ~160 bytes each: ~80 KB on a ~230 KB fila.json)
+ESTADO_PROTEGIDO: dict | None = None  # None, or {"arquivo", "nome", "erro", "desde", "arquivos": [one per file]}
+_protegidos: dict[str, dict] = {}  # normalized path -> {"arquivo", "nome", "erro", "desde", "dono", "relida", ...}
+_restaurados: list[str] = []       # files that came back from their .bak, logged and sent to Discord by the worker
+_bak_em: dict[str, float] = {}     # normalized path -> when its .bak was last refreshed
+_estado_lock = threading.RLock()
+
+
+def _chave_arq(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _ler_json(path, default):
+    """(data, None) when the file (or its .bak) opened; (copy of default, None) when neither exists; (copy of default,
+    error) when it exists but cannot be used. A file that opens with broken JSON comes back from the .bak (persistencia);
+    one that cannot even be opened (locked) is left alone: restoring would put an older copy over a good file."""
+    p = Path(path)
+    bak = persistencia.bak_path_for(p)
+    if not p.exists() and not bak.exists():
+        return copy.deepcopy(default), None
+    erro = ""
+    if p.exists():
+        raw = None
+        for n in range(3):
+            try:
+                raw = p.read_text(encoding="utf-8")
+                break
+            except OSError as e:  # Windows: another process holding it for a moment
+                erro = f"nao consegui abrir: {e}"
+                time.sleep(0.2 * (n + 1))
+        if raw is None:
+            return copy.deepcopy(default), erro
+        try:
+            if raw.strip():
+                return json.loads(raw), None
+            erro = "arquivo vazio"
+        except ValueError as e:
+            erro = f"JSON quebrado: {e}"
+    dados = persistencia.safe_read_json(p, default=None)  # restores from the .bak, keeping the broken one aside
+    if dados is not None:
+        with _estado_lock:
+            _restaurados.append(f"{p.name} ({erro or 'arquivo sumiu'})")
+        print(f"[postagem] {p.name} estava estragado ({erro or 'sumiu'}): voltou do .bak", file=sys.stderr)
+        return dados, None
+    return copy.deepcopy(default), (erro or "o arquivo sumiu") + "; o .bak tambem nao abre"
+
+
+def _atualizar_flag() -> None:
+    global ESTADO_PROTEGIDO
+    regs = [{k: r[k] for k in ("arquivo", "nome", "erro", "desde")} for r in _protegidos.values()]
+    ESTADO_PROTEGIDO = {**regs[0], "arquivos": regs} if regs else None
+
+
+def _proteger(path, erro: str, dono: str = "", relida: bool = False) -> None:
+    k = _chave_arq(path)
+    with _estado_lock:
+        if k in _protegidos:
+            return
+        _protegidos[k] = {"arquivo": str(path), "nome": Path(path).name, "erro": str(erro)[:300],
+                          "desde": int(time.time()), "dono": dono, "relida": relida, "avisado": False}
+        _atualizar_flag()
+    print(f"[postagem] MODO PROTEGIDO: {Path(path).name} nao abre ({erro}). Nada e gravado nele ate voce decidir.",
+          file=sys.stderr)
+
+
+def protegido(path) -> bool:
+    return _chave_arq(path) in _protegidos
+
+
+def ler_estado(path, default, *, dono: str = "", relida: bool = False):
+    """Read a state file through _ler_json; a file that exists but neither it nor its .bak opens enters protected mode
+    (the default is returned, and _write refuses to write over it). `relida`: the caller reads the file again on every
+    use (contas, roleta), so a file fixed by hand leaves protected mode by itself on the next good read."""
+    dados, erro = _ler_json(path, default)
+    if erro:
+        _proteger(path, erro, dono, relida)
+    elif relida and (reg := _protegidos.get(_chave_arq(path))) and reg.get("relida"):
+        with _estado_lock:
+            _protegidos.pop(_chave_arq(path), None)
+            _atualizar_flag()
+    return dados
+
+
+def liberar_protecao(arquivo: str | None = None) -> list[str]:
+    """The user's call: the protected file(s) (by name or path; None = all) start over from what is in memory (the
+    empty default). The bad file is kept as <name>.corrompido.<time> first, so nothing is lost."""
+    soltos = []
+    with _estado_lock:
+        for k, reg in list(_protegidos.items()):
+            if arquivo and arquivo not in (reg["nome"], reg["arquivo"]) and _chave_arq(arquivo) != k:
+                continue
+            p = Path(reg["arquivo"])
+            if p.exists():
+                try:
+                    os.replace(p, p.with_name(f"{p.name}.corrompido.{int(time.time())}"))
+                except OSError:
+                    pass
+            del _protegidos[k]
+            soltos.append(reg["nome"])
+        _atualizar_flag()
+    return soltos
+
+
+def apagar_estado(path) -> None:
+    """Delete a state file on purpose (disconnecting the accounts): its .bak too, or the next read would bring it back."""
+    for f in (Path(path), persistencia.bak_path_for(path)):
+        f.unlink(missing_ok=True)
+
+
 def _load(path: Path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
+    """Read a JSON file (a broken one comes back from its .bak); default when it cannot be used. No protected mode."""
+    return _ler_json(path, default)[0]
 
 
-def _write(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+_gravacao_bloqueada: dict[str, float] = {}
 
 
-fila = _load(FILA_FILE, {})
+def _write(path: Path, data, indent: int = 2) -> None:
+    """Atomic write with fsync and .bak (persistencia). A protected file is never written (logged once a minute)."""
+    k = _chave_arq(path)
+    if k in _protegidos:
+        agora = time.time()
+        if agora - _gravacao_bloqueada.get(k, 0) > 60:
+            _gravacao_bloqueada[k] = agora
+            print(f"[postagem] {Path(path).name} em modo protegido: gravacao ignorada", file=sys.stderr)
+        return
+    agora = time.time()
+    fazer_bak = agora - _bak_em.get(k, 0) >= BAK_INTERVALO_S or not persistencia.bak_path_for(path).exists()
+    for tent in range(3):
+        try:
+            persistencia.atomic_write_json(path, data, indent=indent, backup=fazer_bak)
+            break
+        except PermissionError:  # Windows: a reader holding the file blocks os.replace for a moment
+            if tent == 2:
+                raise
+            time.sleep(0.2 * (tent + 1))
+    if fazer_bak:
+        _bak_em[k] = agora
+
+
+fila = ler_estado(FILA_FILE, {}, dono="postagem")
+if not isinstance(fila, dict):  # valid JSON but not the queue: protected as well, never written over
+    _proteger(FILA_FILE, "fila.json nao e um objeto JSON", "postagem")
+    fila = {}
 fila.setdefault("seq", 0)
 fila.setdefault("itens", [])
 fila.setdefault("log", [])
@@ -139,6 +278,9 @@ _cfg0.setdefault("vaga_vazia_antecedencia_h", 12)  # ...once the slot is this cl
 _cfg0.setdefault("ensaio_diario", True)        # item 11: at noon, what "Agendar sugeridos" would schedule tomorrow
 _cfg0.setdefault("dm_conferida", {})           # item 7: page id -> "YYYY-MM-DD" the DM automation was checked by hand
 _cfg0.setdefault("exigir_dm", False)           # ...and with this on, a Page without it gets no new videos
+# 27/11/2026 (contingências, item 2): free space on the drive of output/, checked every hour
+_cfg0.setdefault("disco_aviso_gb", 5)          # below this, a Discord alert (at most once every 6h)
+_cfg0.setdefault("disco_minimo_gb", 1)         # below this, no new video is copied in (Drive, entrada, Kakashi) until freed
 fila.setdefault("incertos_dia", {})    # page id -> {"dia": Roleta day, "n": uncertain sends that day} (the radar reads it)
 fila.setdefault("paginas_mortas", {})  # page id -> {"desde", "posts", "mediana"} (item 4)
 fila.setdefault("md5_paginas", {})     # md5 of a posted MP4 -> {page id: when}: outlives the cleaning of posted items
@@ -150,9 +292,17 @@ def _salvar() -> None:
 
 
 def _log(msg: str) -> None:
-    with lock:
-        fila["log"] = (fila["log"] + [{"em": int(time.time()), "msg": msg}])[-40:]
-        _salvar()
+    """Never raises (27/11/2026, contingências item 2): the worker logs its errors here, and a full disk or a locked
+    fila.json used to raise again inside the except and kill the thread in silence."""
+    try:
+        with lock:
+            fila["log"] = (fila.get("log", []) + [{"em": int(time.time()), "msg": msg}])[-LOG_MAX:]
+            _salvar()
+    except Exception as e:
+        try:
+            print(f"[postagem] log nao gravado ({e}): {msg}", file=sys.stderr)
+        except Exception:
+            pass
 
 
 def _item(iid) -> dict | None:
@@ -160,7 +310,8 @@ def _item(iid) -> dict | None:
 
 
 def contas() -> dict:
-    return _load(CONTAS_FILE, {"paginas": []})
+    c = ler_estado(CONTAS_FILE, {"paginas": []}, dono="postagem", relida=True)
+    return c if isinstance(c, dict) else {"paginas": []}
 
 
 def _pagina(pid: str) -> dict | None:
@@ -762,7 +913,7 @@ def remover_perfil(body: dict) -> str:
     if tirar_pags:
         paginas = [p for p in paginas if p.get("perfil_id") != pid]
     if not restantes and not paginas:
-        CONTAS_FILE.unlink(missing_ok=True)
+        apagar_estado(CONTAS_FILE)
         return f"Perfil '{alvo.get('rotulo') or alvo.get('nome')}' removido e contas desconectadas."
     melhor = max(restantes, key=lambda x: x.get("token_vence", 0)) if restantes else {}
     c.update(perfis=restantes, paginas=paginas,
@@ -1376,7 +1527,9 @@ def proximo_horario(pid: str) -> int | None:
 
 
 def roleta_dados() -> dict | None:
-    return _load(ROLETA_FILE, None) if ROLETA_FILE.exists() else None
+    if not ROLETA_FILE.exists() and not persistencia.bak_path_for(ROLETA_FILE).exists():
+        return None
+    return ler_estado(ROLETA_FILE, None, dono="postagem", relida=True)
 
 
 ROLETA_COLECOES = ("paginas", "avatares", "dias", "config")
@@ -1989,6 +2142,69 @@ def _bloquear(e: GraphError) -> None:
          + (f"; {voltaram} video(s) agendado(s) voltaram para Rascunhos." if voltaram else "."))
 
 
+# 27/11/2026 (contingências, item 1): a send to a Page whose profile has its app blocked (the Janaina F, subcode 5258005)
+# used to call _bloquear and give back the whole agenda. Now it marks that profile and its Pages (sem acesso), gives back
+# only their scheduled videos and the other Pages go on. The global block stays for a block with no known profile and
+# for a second profile blocked within BLOQUEIO_GLOBAL_JANELA_S (then it is the app as a whole).
+BLOQUEIO_GLOBAL_JANELA_S = 30 * 60
+_bloqueios_envio: dict[str, float] = {}  # profile id -> when a send to one of its Pages hit the app block
+
+
+def _perfil_do_bloqueio(e: GraphError, pagina: dict | None) -> str:
+    """The profile id a send's block belongs to, or "" when it is not a profile's block (or the profile is unknown)."""
+    if not pagina:
+        return ""
+    c = contas()
+    perfis = _perfis_lista(c)
+    pf_id = str(pagina.get("perfil_id") or "")
+    if not pf_id and len(perfis) == 1:  # a Page saved before profiles existed belongs to the only one
+        pf_id = str(perfis[0].get("id") or "")
+    if not pf_id:
+        return ""
+    marcado = pf_id in (fila["config"].get("perfis_bloqueados") or {})
+    return pf_id if (_app_bloqueado(e) or marcado) else ""
+
+
+def _bloquear_perfil(pf_id: str, e: GraphError, pid: str, dest: str = "", nome_item: str = "") -> bool:
+    """Profile pf_id has its app blocked: record it (perfis_bloqueados), mark its Pages without access and give back
+    their scheduled videos as drafts (keeping their time). False (nothing done) when another profile hit the block in
+    the last BLOQUEIO_GLOBAL_JANELA_S: then the caller blocks everything (_bloquear)."""
+    agora = time.time()
+    with lock:
+        for k in [k for k, t in _bloqueios_envio.items() if agora - t > BLOQUEIO_GLOBAL_JANELA_S]:
+            del _bloqueios_envio[k]
+        _bloqueios_envio[pf_id] = agora
+        outros = sorted(k for k in _bloqueios_envio if k != pf_id)
+    if outros:
+        _log(f"App bloqueado em {len(outros) + 1} perfis diferentes em menos de "
+             f"{BLOQUEIO_GLOBAL_JANELA_S // 60} min: bloqueio geral.")
+        return False
+    c = contas()
+    perfis = _perfis_lista(c)
+    pf = next((x for x in perfis if str(x.get("id") or "") == pf_id), {"id": pf_id, "nome": pf_id})
+    rotulo = pf.get("rotulo") or pf.get("nome") or pf_id
+    _perfis_bloqueados_agora({pf_id: (pf, e)}, set())
+    do_perfil = [p for p in c.get("paginas", []) if (p.get("perfil_id") or "") == pf_id
+                 or (len(perfis) == 1 and not p.get("perfil_id")) or p.get("id") == pid]
+    _marcar_sem_acesso([(p["id"], p.get("nome") or p["id"], f"perfil {rotulo} com o app bloqueado pela Meta")
+                        for p in do_perfil])
+    pids = {p["id"] for p in do_perfil}
+    voltaram = 0
+    with lock:
+        for item in fila["itens"]:
+            rest = _restantes(item)
+            if (item["status"] == "agendado" and rest and not item.get("andamento")
+                    and all(d.partition(":")[2] in pids for d in rest)):
+                item["status"] = "rascunho" if not item["resultados"] else "erro"
+                voltaram += 1
+        _salvar()
+    _log(f"App bloqueado no perfil {rotulo} ao enviar"
+         + (f" · {_nome_destino(dest)} · {nome_item}" if dest else "")
+         + f". So as Paginas desse perfil param ({len(pids)}); {voltaram} video(s) delas voltaram para Rascunhos "
+           "(com o horario). As outras Paginas seguem postando.")
+    return True
+
+
 _bloq = {"checado": 0.0}
 
 
@@ -2332,10 +2548,19 @@ def _postar_devidos() -> None:
                        **({"id_envio": e.video_id} if getattr(e, "video_id", None) else {})}
             else:
                 res = {"estado": "erro", "erro": str(e)}
-            if isinstance(e, GraphError) and e.bloqueio:
+            if isinstance(e, GraphError) and (e.bloqueio or _app_bloqueado(e)):
                 bloqueio = e
             restrita = isinstance(e, GraphError) and e.code == RESTRICAO_COD
         _envio["ultimo"] = time.time()
+        if bloqueio and (pf_bloq := _perfil_do_bloqueio(bloqueio, pagina)):
+            # 27/11/2026 (contingências, item 1): the app of this Page's profile is blocked, not the whole Kakashi:
+            # only that profile's Pages stop; the others go on (the global block needs a second profile in 30 min)
+            with lock:
+                if item := _item(iid):
+                    _fim_envio(item)
+                    _salvar()
+            if _bloquear_perfil(pf_bloq, bloqueio, pid, dest, nome_item):
+                return
         if res.get("estado") == "erro" and not bloqueio and not restrita:
             with lock:
                 item = _item(iid)
@@ -2837,28 +3062,94 @@ def _sincronizar_nuvem(forcar: bool = False) -> None:
         pass
 
 
-def _alerta_discord(chave: str, texto: str) -> None:
-    """Send an operational alert to the Discord webhook configured in radar.json (at most once every 6h per key)."""
+# 27/11/2026 (contingências, item 6): an alert is marked as sent only after Discord took it. Before, the key was written
+# first and the error swallowed, so a Discord hiccup lost the alert for 6h. Now a failed one waits in _alertas_pendentes
+# and the worker tries it again (_reenviar_alertas), at most once every ALERTA_RETENTAR_S, for up to a day.
+ALERTA_RETENTAR_S = 600
+ALERTA_DESISTIR_S = 86400
+_alertas_pendentes: dict[str, dict] = {}  # key -> {"texto", "tentou", "desde"}
+_alertas_enviando: set[str] = set()
+_webhook_cache: dict = {"marca": None, "url": ""}
+
+
+def _webhook_discord() -> str:
+    """The radar's webhook (radar.json config), read again only when radar.json changes (it is ~5 MB)."""
+    f = DIR / "radar.json"
+    try:
+        marca = f.stat().st_mtime_ns
+    except OSError:
+        return ""
+    if _webhook_cache["marca"] != marca:
+        dados = _load(f, {})
+        r_cfg = (dados.get("config") if isinstance(dados, dict) else None) or {}
+        _webhook_cache.update(marca=marca, url=r_cfg.get("webhook") or r_cfg.get("webhook_relatorio") or "")
+    return _webhook_cache["url"]
+
+
+def _enviar_discord(texto: str) -> bool:
+    url = _webhook_discord()
+    if not url:
+        return False
+    corpo = json.dumps({"content": texto[:1900], "allowed_mentions": {"parse": []}}).encode()
+    req = urllib.request.Request(url, corpo, {"Content-Type": "application/json", "User-Agent": "Kakashi-Postagem/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            return True
+    except Exception:
+        return False
+
+
+def _alerta_discord(chave: str, texto: str) -> bool:
+    """Send an operational alert to the Discord webhook configured in radar.json (at most once every 6h per key).
+    True when it went out (now or within the last 6h); False when it did not (it is tried again by the worker)."""
     try:
         agora = int(time.time())
         with lock:
             alertas = fila.setdefault("alertas_discord", {})
             if agora - int(alertas.get(chave) or 0) < 6 * 3600:
-                return
+                return True
+            pend = _alertas_pendentes.get(chave)
+            if pend and agora - pend["tentou"] < ALERTA_RETENTAR_S:
+                pend["texto"] = texto
+                return False
+            if chave in _alertas_enviando:
+                return False
+            _alertas_enviando.add(chave)
+        try:
+            ok = _enviar_discord(texto)
+        finally:
+            with lock:
+                _alertas_enviando.discard(chave)
+        with lock:
+            if not ok:
+                _alertas_pendentes[chave] = {"texto": texto, "tentou": agora,
+                                             "desde": (pend or {}).get("desde") or agora}
+                for k in sorted(_alertas_pendentes, key=lambda k: _alertas_pendentes[k]["desde"])[:-100]:
+                    del _alertas_pendentes[k]  # never more than 100 waiting
+                return False
+            _alertas_pendentes.pop(chave, None)
+            alertas = fila.setdefault("alertas_discord", {})
             for k in [k for k, t in alertas.items() if agora - int(t or 0) > 7 * 86400]:
                 del alertas[k]  # 27/11/2026: keys now carry a day or ids; old ones would pile up
             alertas[chave] = agora
+        try:
             _salvar()
-        r_cfg = _load(DIR / "radar.json", {}).get("config", {})
-        url = r_cfg.get("webhook") or r_cfg.get("webhook_relatorio") or ""
-        if not url:
-            return
-        corpo = json.dumps({"content": texto[:1900], "allowed_mentions": {"parse": []}}).encode()
-        req = urllib.request.Request(url, corpo, {"Content-Type": "application/json", "User-Agent": "Kakashi-Postagem/1.0"})
-        with urllib.request.urlopen(req, timeout=15):
+        except Exception:
             pass
+        return True
     except Exception:
-        pass
+        return False
+
+
+def _reenviar_alertas() -> None:
+    """Worker step: alerts Discord did not take go again, each at most once every ALERTA_RETENTAR_S, for up to a day."""
+    agora = time.time()
+    with lock:
+        for k in [k for k, p in _alertas_pendentes.items() if agora - p["desde"] > ALERTA_DESISTIR_S]:
+            del _alertas_pendentes[k]
+        devidos = [(k, p["texto"]) for k, p in _alertas_pendentes.items() if agora - p["tentou"] >= ALERTA_RETENTAR_S]
+    for k, texto in devidos:
+        _alerta_discord(k, texto)
 
 
 def _checar_atrasos() -> None:
@@ -2895,21 +3186,158 @@ def _manter_acordado() -> None:
         pass
 
 
+# 27/11/2026 (contingências, item 2): the worker must never die in silence. _log never raises, each step and the turn
+# itself are guarded, ULTIMA_VOLTA says when the loop last moved (the panel warns when it stops) and garantir_worker()
+# starts the thread again if it died. The free space of output/'s drive is checked every hour (_checar_disco).
+ULTIMA_VOLTA: float = 0.0        # time.time() of the loop's last sign of life (start of a turn and after each step)
+PASSO_ATUAL: dict = {}           # {"nome", "desde"} of the step running now (empty between turns)
+DISCO_CHEIO: bool = False        # free space under disco_minimo_gb: no new video is copied in until it is freed
+DISCO: dict = {"livre_gb": None, "checado": 0.0}
+DISCO_CHECAR_S = 3600
+DISCO_CHEIO_CHECAR_S = 300       # while full, looked at every 5 min so the copies resume soon after space is freed
+_worker_thread: threading.Thread | None = None
+_worker_lock = threading.Lock()
+_PASSOS_DE_VIDEO = ("_scan_entrada", "_scan_drive", "_scan_kakashi")  # the steps that copy new videos in
+_PASSOS_PROTEGIDO = ("_manter_acordado", "_avisar_estado", "_reenviar_alertas", "_checar_disco")  # run even then
+
+
+def _pasta_existente(p: Path) -> Path:
+    p = Path(p)
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    return p
+
+
+def _checar_disco(forcar: bool = False) -> None:
+    global DISCO_CHEIO
+    agora = time.time()
+    if not forcar and agora - DISCO["checado"] < (DISCO_CHEIO_CHECAR_S if DISCO_CHEIO else DISCO_CHECAR_S):
+        return
+    DISCO["checado"] = agora
+    cfg = fila.get("config", {})
+    aviso, minimo = float(cfg.get("disco_aviso_gb", 5) or 0), float(cfg.get("disco_minimo_gb", 1) or 0)
+    try:
+        livre = shutil.disk_usage(str(_pasta_existente(DIR))).free / 1024 ** 3
+    except OSError:
+        return
+    DISCO["livre_gb"] = round(livre, 2)
+    estava = DISCO_CHEIO
+    DISCO_CHEIO = bool(minimo) and livre < minimo
+    if DISCO_CHEIO and not estava:
+        _log(f"DISCO QUASE CHEIO: {livre:.1f} GB livres (minimo {minimo:g} GB). Nenhum video novo entra na fila "
+             "(Drive, pasta de entrada, Kakashi) ate liberar espaco.")
+        _alerta_discord("disco_cheio", f"🛑 **Disco quase cheio no PC do Kakashi:** {livre:.1f} GB livres. Nenhum vídeo "
+                        "novo entra na fila até liberar espaço (os agendados seguem saindo).")
+    elif estava and not DISCO_CHEIO:
+        _log(f"Espaco em disco liberado ({livre:.1f} GB livres): os videos novos voltam a entrar.")
+    if aviso and livre < aviso and not DISCO_CHEIO:
+        _alerta_discord("disco_baixo", f"⚠️ **Pouco espaço em disco no PC do Kakashi:** {livre:.1f} GB livres (aviso "
+                        f"abaixo de {aviso:g} GB; abaixo de {minimo:g} GB os vídeos novos param de entrar).")
+
+
+def _avisar_estado() -> None:
+    """Worker step: files restored from their .bak and files in protected mode are logged and sent to Discord once
+    (the queue cannot log while it is being loaded, before _alerta_discord exists). A protected file read again on
+    every use (contas, roleta) is tried again here, so the worker resumes by itself once it is fixed by hand."""
+    for r in [r for r in list(_protegidos.values()) if r.get("relida")]:
+        if ler_estado(r["arquivo"], None, dono=r.get("dono", ""), relida=True) is not None:
+            _log(f"{r['nome']} voltou a abrir: saiu do modo protegido.")
+    with _estado_lock:
+        restaurados, _restaurados[:] = list(_restaurados), []
+        novos = [r for r in _protegidos.values() if not r.get("avisado")]
+        for r in novos:
+            r["avisado"] = True
+    if restaurados:
+        _log(f"Arquivo(s) estragado(s) voltaram da copia de seguranca (.bak): {', '.join(restaurados)}. O estragado "
+             "ficou guardado como .corrompido.")
+        _alerta_discord(f"restaurado:{int(time.time())}", "♻️ **Kakashi: arquivo estragado voltou da cópia de segurança "
+                        f"(.bak):** {', '.join(restaurados)[:1500]}. O estragado ficou guardado como `.corrompido`.")
+    for r in novos:
+        parada = r.get("dono") == "postagem"
+        _log(f"MODO PROTEGIDO: {r['nome']} nao abre e o .bak tambem nao ({r['erro']}). Nada e gravado nele ate voce "
+             "decidir" + (": a rotina de postagem fica parada." if parada else "."))
+        _alerta_discord(f"estado_protegido:{r['nome']}", f"🛑 **Kakashi em modo protegido: `{r['nome']}` não abre** e a "
+                        f"cópia `.bak` também não ({r['erro'][:300]}). Nada é gravado nele até você decidir (corrigir à "
+                        "mão e reiniciar o painel, ou começar vazio)." + (" A rotina de postagem fica parada." if parada else ""))
+
+
+def _passos() -> tuple:
+    return (_manter_acordado, _avisar_estado, _reenviar_alertas, _checar_disco, _sincronizar_nuvem, _checar_tokens,
+            _auto_paginas, _scan_entrada, _scan_drive, _scan_kakashi, _ler_radar_postagem, _repor_auto, *EXTRA_PASSOS,
+            _preencher_vagas_vazias, _postar_devidos, _acompanhar_meta, _conferir_meta, _resolver_incertos,
+            _checar_atrasos, _limpar_postados, _md5_pendentes, _ensaio_diario)
+
+
+def _pular_passo(passo) -> bool:
+    """A step that must not run now: everything but the alerts while one of the queue's own files (fila, contas,
+    roleta) is protected; a module's steps while its file is protected; the video copies while the disk is full."""
+    nome = getattr(passo, "__name__", "")
+    donos = {r.get("dono") for r in list(_protegidos.values())} - {"", None}
+    if nome in _PASSOS_PROTEGIDO and getattr(passo, "__module__", None) == __name__:
+        return False
+    if "postagem" in donos:
+        return True
+    if getattr(passo, "__module__", None) in donos:
+        return True
+    return DISCO_CHEIO and nome in _PASSOS_DE_VIDEO
+
+
 def _worker() -> None:
+    global ULTIMA_VOLTA
     while True:
-        for passo in (_manter_acordado, _sincronizar_nuvem, _checar_tokens, _auto_paginas, _scan_entrada, _scan_drive, _scan_kakashi,
-                      _ler_radar_postagem, _repor_auto, *EXTRA_PASSOS, _preencher_vagas_vazias, _postar_devidos,
-                      _acompanhar_meta, _conferir_meta, _resolver_incertos, _checar_atrasos, _limpar_postados,
-                      _md5_pendentes, _ensaio_diario):
+        try:
+            ULTIMA_VOLTA = time.time()
+            for passo in _passos():
+                if _pular_passo(passo):
+                    continue
+                PASSO_ATUAL.update(nome=getattr(passo, "__name__", "?"), desde=time.time())
+                try:
+                    passo()
+                except Exception as e:  # keep the loop alive whatever one pass hits
+                    _log(f"Erro interno ({getattr(passo, '__name__', '?')}): {e}")
+                ULTIMA_VOLTA = time.time()
+            PASSO_ATUAL.clear()
+        except Exception as e:  # even the guard failed (a bad EXTRA_PASSOS entry...): next turn
             try:
-                passo()
-            except Exception as e:  # keep the loop alive whatever one pass hits
-                _log(f"Erro interno ({passo.__name__}): {e}")
-        wake.wait(10)
-        wake.clear()
+                print(f"[postagem] volta da rotina falhou: {e}", file=sys.stderr)
+            except Exception:
+                pass
+        try:
+            wake.wait(10)
+            wake.clear()
+        except Exception:
+            time.sleep(10)
+
+
+def _ligar_worker() -> threading.Thread:
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = threading.Thread(target=_worker, daemon=True, name="postagem-worker")
+            _worker_thread.start()
+        return _worker_thread
+
+
+def garantir_worker() -> bool:
+    """The panel calls this every minute: True when the worker thread had died and was started again. False when it is
+    alive, or when iniciar() never started it (starting it without iniciar would skip its reconciliation of sends cut
+    in the middle)."""
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is None or _worker_thread.is_alive():
+            return False
+        _worker_thread = threading.Thread(target=_worker, daemon=True, name="postagem-worker")
+        _worker_thread.start()
+    _log("A rotina de postagem tinha parado: religada.")
+    return True
 
 
 def iniciar() -> None:
+    if any(r.get("dono") == "postagem" for r in list(_protegidos.values())):
+        # 27/11/2026 (contingências, item 0): fila/contas/roleta did not open. Nothing is reconciled, synced with the
+        # Nuvem or written: the worker only sends the alert and waits for the user
+        _ligar_worker()
+        return
     _sincronizar_nuvem(forcar=True)
     with lock:
         if "vistos" not in fila:
@@ -2949,7 +3377,7 @@ def iniciar() -> None:
         criar_pastas_drive()
     except OSError:
         pass
-    threading.Thread(target=_worker, daemon=True).start()
+    _ligar_worker()
 
 
 # ─── Distribution rules (27/11/2026, from the Zerum comparison) ───
@@ -4095,7 +4523,7 @@ def configurar_drive(body: dict) -> str:
 
 
 def desconectar(_body: dict) -> str:
-    CONTAS_FILE.unlink(missing_ok=True)
+    apagar_estado(CONTAS_FILE)
     return "Contas desconectadas (tokens apagados deste PC)."
 
 

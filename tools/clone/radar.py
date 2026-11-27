@@ -150,7 +150,12 @@ _analise = threading.Lock()  # one run of Claude Code at a time
 _claude = None  # the panel's claude_exe
 _fotos = None  # the panel's list of (avatar number, photo path), numbered as the videos are
 
-estado = postagem._load(RADAR_FILE, {})
+# 27/11/2026 (contingências, item 0): a broken radar.json comes back from its .bak; if neither opens, protected mode
+# (postagem.ESTADO_PROTEGIDO): the radar runs on an empty state in memory and _salvar never writes over the file
+estado = postagem.ler_estado(RADAR_FILE, {}, dono="radar")
+if not isinstance(estado, dict):
+    postagem._proteger(RADAR_FILE, "radar.json nao e um objeto JSON", "radar")
+    estado = {}
 estado.setdefault("posts", {})  # "fb:<video id>" -> the video and its numbers
 estado.setdefault("registro", {})  # the same keys -> avatar and format, copied from the queue while it has them
 estado.setdefault("ignoradas", [])  # Roleta suggestions the user turned down
@@ -204,6 +209,7 @@ estado.setdefault("saude", {})  # Page id -> {ok_em, erro, erro_em, avisado_em, 
 
 
 def _salvar() -> None:
+    """Atomic, fsync, .bak at most every 10 min (radar.json is ~5 MB); skipped while radar.json is protected."""
     with lock:
         postagem._write(RADAR_FILE, estado)
 

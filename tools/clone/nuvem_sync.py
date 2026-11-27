@@ -23,8 +23,16 @@ GH_EXE = Path(__file__).resolve().parents[1] / "nuvem_bin" / "gh.exe"
 GH_REPO = "diegoal876/kakashi-nuvem"
 GDRIVE_NUVEM = "gdrive:Non Shop/001/_kakashi_nuvem"
 # The window rodar_nuvem.PC_ATIVO_JANELA_S uses: a heartbeat on the Drive younger than this is the PC awake for the
-# Nuvem, which then quits in seconds (the workflow's own check gives it 300 s)
+# Nuvem, which then quits in seconds. 27/11/2026 (item 19): the workflow used 300 s; now the same 240 s everywhere
+# (env PC_ATIVO_JANELA_S in kakashi-nuvem.yml). With 300 there, an "Agendar" that woke the Nuvem at 240-299 s was
+# wasted: the workflow still took the PC for awake and quit. enviar_nuvem.py refuses to send if the three differ.
 PC_ATIVO_JANELA_S = 240
+# 27/11/2026 (item 17): warn on Discord (once a day) when the PC comes back and the Nuvem did not post what was due
+# while the PC was off: a video due in the last 8h of that window, at least 30 min before the PC came back, still
+# waiting, and no Nuvem run (nuvem_status.json) in the last 8h.
+NUVEM_PARADA_JANELA_S = 8 * 3600
+NUVEM_PARADA_FOLGA_S = 30 * 60
+NUVEM_AVISOS_ARQ = "nuvem_avisos.json"  # in postagem.DIR (never in the exchange folder, which goes up to the Drive)
 _estado_sync = {
     "ultimo": 0.0,
     "mtimes": {},
@@ -34,6 +42,8 @@ _estado_sync = {
     "checou_nuvem": False,
     "encerrando": False,
     "hb_nuvem_em": 0,  # "em" of the last heartbeat that reached the Drive (0: none yet, or the PC said it was off)
+    "vivo_em": 0.0,    # last sync call of this process (item 17)
+    "fora": None,      # (since, until): the last stretch the Nuvem would have taken this PC for off, still unchecked
 }
 
 
@@ -481,7 +491,7 @@ def importar_da_nuvem(exigir_rede: bool = False) -> tuple[bool, bool]:
             logs_loc = {(l.get("em"), l.get("msg")) for l in postagem.fila.get("log", [])}
             novos_logs = [l for l in fila_nuvem.get("log", []) if (l.get("em"), l.get("msg")) not in logs_loc]
             if novos_logs:
-                postagem.fila["log"] = sorted(postagem.fila.get("log", []) + novos_logs, key=lambda x: x.get("em", 0))[-40:]
+                postagem.fila["log"] = sorted(postagem.fila.get("log", []) + novos_logs, key=lambda x: x.get("em", 0))[-getattr(postagem, "LOG_MAX", 40):]
                 mudou = True
             postagem.fila["nuvem_importado_em"] = nuvem_em
             _estado_sync["importado_em"] = nuvem_em
@@ -529,9 +539,89 @@ def importar_da_nuvem(exigir_rede: bool = False) -> tuple[bool, bool]:
     return mudou, True
 
 
+def _vivo_no_disco() -> float:
+    """When this PC was last alive before this process: the local heartbeat in the exchange folder is rewritten on
+    every sync and at shutdown, so its mtime survives a restart, a crash or a power cut. 0 when unknown."""
+    nuvem = pasta_nuvem()
+    try:
+        return (nuvem / "heartbeat_pc.json").stat().st_mtime if nuvem else 0.0
+    except OSError:
+        return 0.0
+
+
+def _registrar_vivo(agora: float) -> None:
+    """Item 17: notes the stretch this PC was away (off, asleep, panel down) long enough for the Nuvem to take over."""
+    antes = float(_estado_sync.get("vivo_em") or 0.0) or _vivo_no_disco()
+    if antes and agora - antes >= PC_ATIVO_JANELA_S:
+        _estado_sync["fora"] = (antes, agora)
+    _estado_sync["vivo_em"] = agora
+
+
+def _devidos_para_a_nuvem(desde: float, ate: float) -> list[dict]:
+    """Scheduled videos due in [desde, ate] still waiting, leaving out Pages that wait on purpose (dead token, no access,
+    stopped by uncertain sends): those the Nuvem would not post either."""
+    with postagem.lock:
+        caidas = set((postagem.fila.get("tokens_caidos") or {}).get("ids", []))
+        if hasattr(postagem, "_paginas_sem_envio"):
+            try:
+                caidas |= postagem._paginas_sem_envio()
+            except Exception:
+                pass
+        return [i for i in postagem.fila.get("itens", [])
+                if i.get("status") in ("agendado", "postando") and i.get("quando") and desde <= i["quando"] <= ate
+                and any(d.partition(":")[2] not in caidas for d in postagem._restantes(i))]
+
+
+def _conferir_nuvem_parada(agora: float | None = None, avisar=None) -> bool:
+    """Item 17 (27/11/2026): called once after the PC comes back and has read the Nuvem's nuvem_status.json. Warns on
+    Discord, at most once a day, when the Nuvem did not post what was due while the PC was away. Returns True if
+    it warned. `avisar(chave, texto)` defaults to postagem._alerta_discord (radar.json's webhook)."""
+    fora = _estado_sync.get("fora")
+    if not fora:
+        return False
+    _estado_sync["fora"] = None  # one check per return of the PC
+    agora = time.time() if agora is None else agora
+    ini, fim = fora
+    desde, ate = max(ini, agora - NUVEM_PARADA_JANELA_S), fim - NUVEM_PARADA_FOLGA_S
+    if ate <= desde:
+        return False
+    nuvem = pasta_nuvem()
+    st = (_ler_json(nuvem / "nuvem_status.json") if nuvem else None) or {}
+    nuvem_em = int(st.get("nuvem_em") or 0)
+    if nuvem_em and agora - nuvem_em < NUVEM_PARADA_JANELA_S:
+        return False
+    devidos = _devidos_para_a_nuvem(desde, ate)
+    if not devidos:
+        return False
+    hoje = time.strftime("%Y-%m-%d", time.localtime(agora))
+    arq = postagem.DIR / NUVEM_AVISOS_ARQ
+    marcas = _ler_json(arq) or {}
+    if marcas.get("nuvem_parada") == hoje:
+        return False
+    h = lambda t: time.strftime("%d/%m %H:%M", time.localtime(t))  # noqa: E731
+    ultima = h(nuvem_em) if nuvem_em else "nenhuma registrada"
+    texto = (f"⚠️ **A Nuvem não postou enquanto o PC estava fora** ({h(ini)} → {h(fim)}): {len(devidos)} vídeo(s) "
+             f"agendado(s) nesse período ficaram esperando, e a última rodada da Nuvem foi {ultima}. O PC posta os "
+             f"atrasados agora. Confira `gh run list -R {GH_REPO}` (execução vermelha, segredo RCLONE_CONF vencido "
+             "ou o GitHub sem rodar).")
+    try:
+        (avisar or postagem._alerta_discord)(f"nuvem_parada:{hoje}", texto)
+    except Exception:
+        return False
+    marcas["nuvem_parada"] = hoje
+    _gravar_json(arq, marcas)
+    try:
+        postagem._log(f"Nuvem: nao postou com o PC fora ({h(ini)} a {h(fim)}); {len(devidos)} video(s) atrasado(s). "
+                      "Aviso enviado ao Discord.")
+    except Exception:
+        pass
+    return True
+
+
 def exportar_para_nuvem(forcar: bool = False) -> None:
     """Write PC heartbeat and copy updated JSONs + pending video files to Google Drive (_kakashi_nuvem)."""
     agora = time.time()
+    _registrar_vivo(agora)
     gap_sono = agora - _estado_sync["ultimo"] > 120
     if not forcar and agora - _estado_sync["ultimo"] < INTERVALO_SYNC_S:
         return
@@ -558,6 +648,11 @@ def exportar_para_nuvem(forcar: bool = False) -> None:
         return
     _estado_sync["checou_nuvem"] = True
     _estado_sync["ultimo"] = agora
+    if _estado_sync.get("fora"):
+        try:
+            _conferir_nuvem_parada(agora)  # nuvem_status.json was just downloaded (the gap forced the remote check)
+        except Exception:
+            pass
 
     _gravar_json(
         nuvem / "heartbeat_pc.json",

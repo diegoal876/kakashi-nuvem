@@ -19,7 +19,10 @@ if str(HERE) not in sys.path:
 import postagem
 import radar
 
-PC_ATIVO_JANELA_S = 240  # 4 minutes: if the PC updated heartbeat_pc.json within 4 min, the PC is awake
+# 4 minutes: if the PC updated heartbeat_pc.json within 4 min, the PC is awake. 27/11/2026 (item 19): one value
+# everywhere: nuvem_sync.PC_ATIVO_JANELA_S (the PC's "Agendar" decision) and env PC_ATIVO_JANELA_S in
+# kakashi-nuvem.yml (heartbeat check and chaining) are 240 too; enviar_nuvem.py refuses to send if they differ.
+PC_ATIVO_JANELA_S = 240
 MAX_ENVIOS_POR_EXECUCAO = 80  # Up to 80 videos per cloud run, then auto-chains next workflow run
 TEMPO_MAX_EXECUCAO_S = 35 * 60  # 35m max active time per GitHub Actions job shift
 SENTINELA_JANELA_S = 20 * 60  # 20 minutes: only wait inside the container if a post is due within 20 min

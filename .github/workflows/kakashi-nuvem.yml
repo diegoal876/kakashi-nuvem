@@ -28,10 +28,25 @@ jobs:
       POSTAGEM_DRIVE: ${{ github.workspace }}/drive_postagens
       AVATAR_DRIVE_DIR: ${{ github.workspace }}/drive_avatares
       FORCAR_NUVEM: ${{ github.event.inputs.forcar || '0' }}
+      # 27/11/2026: the same PC-off window as rodar_nuvem.PC_ATIVO_JANELA_S and nuvem_sync.PC_ATIVO_JANELA_S (240 s;
+      # it was 300 here). enviar_nuvem.py on the PC refuses to send if they differ.
+      PC_ATIVO_JANELA_S: '240'
 
     steps:
       - name: Checkout codigo do Kakashi
         uses: actions/checkout@v4
+
+      # 27/11/2026 (contingencia 13): a broken push used to show up only as a red run in the middle of posting. The
+      # modules are imported first, in an empty folder (nothing of the real queue is read or written); if this
+      # fails, every later step is skipped, the queue on the Drive stays untouched and the Discord warning goes out.
+      - name: Conferir o codigo da Nuvem (importa os modulos)
+        id: conferir_codigo
+        timeout-minutes: 2
+        run: |
+          VAZIO="$(mktemp -d)"
+          cd tools/clone
+          export POSTAGEM_DIR="$VAZIO" POSTAGEM_DRIVE="$VAZIO/drive" AVATAR_DRIVE_DIR="$VAZIO/avatares" GITHUB_ACTIONS=1
+          python3 -c "import rodar_nuvem, postagem, radar; print('Codigo da Nuvem importa sem erro.')"
 
       - name: Configurar rclone (Google Drive)
         env:
@@ -61,7 +76,7 @@ jobs:
               try:
                   hb = json.loads(hb_path.read_text(encoding="utf-8"))
                   delta = int(time.time()) - int(hb.get("em") or 0)
-                  if 0 <= delta < 300:
+                  if 0 <= delta < int(os.environ["PC_ATIVO_JANELA_S"]):
                       print(f"PC acordado ha {delta}s ({hb.get('hora')}). Nuvem em standby.")
                       ativo = True
               except Exception:
@@ -142,7 +157,7 @@ jobs:
           if hb_path.is_file():
               try:
                   hb = json.loads(hb_path.read_text(encoding="utf-8"))
-                  if 0 <= int(agora) - int(hb.get("em") or 0) < 300:
+                  if 0 <= int(agora) - int(hb.get("em") or 0) < int(os.environ["PC_ATIVO_JANELA_S"]):
                       raise SystemExit(0)
               except Exception:
                   pass
@@ -164,3 +179,35 @@ jobs:
         continue-on-error: true
         run: |
           python3 tools/clone/rodar_nuvem.py --radar
+
+      # 27/11/2026 (contingencia 17): a red run (code that does not import, rclone/Drive key expired, poster crashed,
+      # job cut by the time limit) warns on Discord. Needs the repository secret DISCORD_WEBHOOK; without it this
+      # step just says so and ends green.
+      - name: Avisar no Discord que a Nuvem falhou
+        if: failure() || cancelled()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENTO: ${{ github.event_name }}
+          PASSO_CODIGO: ${{ steps.conferir_codigo.outcome }}
+          PASSO_POSTAR: ${{ steps.postar.outcome }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK" ]; then echo "Sem o segredo DISCORD_WEBHOOK: aviso nao enviado."; exit 0; fi
+          python3 - << 'EOF' || true
+          import json, os, urllib.request
+          cod, post = os.environ.get("PASSO_CODIGO") or "-", os.environ.get("PASSO_POSTAR") or "-"
+          motivo = ("o codigo da Nuvem nao importa (envio quebrado); a fila nao foi tocada" if cod == "failure"
+                    else "o postador falhou" if post == "failure" else "uma etapa falhou ou o tempo do job acabou")
+          texto = (f"🔴 **Kakashi Nuvem falhou** ({os.environ.get('EVENTO')}): {motivo}. "
+                   f"Codigo: {cod} · postador: {post}. {os.environ.get('RUN_URL')}")
+          req = urllib.request.Request(os.environ["DISCORD_WEBHOOK"],
+                                       json.dumps({"content": texto[:1900], "allowed_mentions": {"parse": []}}).encode(),
+                                       {"Content-Type": "application/json", "User-Agent": "Kakashi-Nuvem/1.0"})
+          try:
+              urllib.request.urlopen(req, timeout=20).close()
+              print("Aviso enviado ao Discord.")
+          except Exception as e:
+              print(f"Discord nao recebeu o aviso: {e}")
+          EOF
