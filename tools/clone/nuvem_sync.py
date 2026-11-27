@@ -496,6 +496,14 @@ def importar_da_nuvem(exigir_rede: bool = False) -> tuple[bool, bool]:
                     if not p_l or int(p_n.get("lido") or 0) >= int(p_l.get("lido") or 0):
                         radar.estado["posts"][k] = p_n
                 radar.estado.setdefault("registro", {}).update(radar_nuvem.get("registro") or {})
+                # 27/11/2026: health of each Page's reading; the newest record per Page wins (keeps avisado_em, so a
+                # Page warned on one side is not warned again on the other)
+                for pid, s_n in (radar_nuvem.get("saude") or {}).items():
+                    s_l = radar.estado.setdefault("saude", {}).get(pid) or {}
+                    if max(int(s_n.get("ok_em") or 0), int(s_n.get("erro_em") or 0)) >= max(
+                            int(s_l.get("ok_em") or 0), int(s_l.get("erro_em") or 0)):
+                        radar.estado["saude"][pid] = {**s_n, "avisado_em": max(int(s_n.get("avisado_em") or 0),
+                                                                              int(s_l.get("avisado_em") or 0)) or None}
                 for campo in ("ultima_coleta", "ultima_tentativa", "resumo_dia", "relatorio_dia", "prioridade_dia",
                               "fracas", "fracas_avisadas", "avatares_fracos", "avatares_fracos_avisados", "restricao_avisada"):
                     if campo in radar_nuvem:

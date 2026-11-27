@@ -196,6 +196,11 @@ estado.setdefault("ultima_tentativa", 0)
 estado.setdefault("ultima_coleta", 0)
 estado.setdefault("erro", "")
 estado.setdefault("faltam", [])  # Meta permissions the collection found missing
+# 27/11/2026 (docs/analises/zerum-x-kakashi-metricas.md, items 8, 12 and 15)
+for _campo, _valor in (("hist_dias_cheios", 3), ("reler_ate_dias", 60), ("reler_crescendo_pct", 5),
+                       ("saude_alerta_h", 12), ("pedidos_ativo", True), ("pedidos_max_dias", 7)):
+    estado["config"].setdefault(_campo, _valor)
+estado.setdefault("saude", {})  # Page id -> {ok_em, erro, erro_em, avisado_em, desde}: the last good reading of each Page
 
 
 def _salvar() -> None:
@@ -292,6 +297,19 @@ def metricas_fb(j: dict, duracao=None) -> dict:
         r["comments"] = _numero(acoes["comment"])
     if (ms := _numero(m.get("post_video_avg_time_watched"))) is not None:
         r["assistido_s"] = round(ms / 1000, 1)
+    # 27/11/2026: reach, reactions and replays already come in this same answer (no extra call). Kept only; nothing
+    # decides on them yet. Reach is the first one Meta gives of these.
+    alcance = next((n for k in ("post_impressions_unique", "post_video_reach", "post_total_media_view_unique")
+                    if (n := _numero(m.get(k))) is not None), None)
+    if alcance is not None:
+        r["alcance"] = alcance
+    por_tipo = m.get("post_video_likes_by_reaction_type")
+    if isinstance(por_tipo, dict) and por_tipo:
+        r["reacoes"] = sum(n for v in por_tipo.values() if (n := _numero(v)) is not None)
+    elif (n := _numero(m.get("post_reactions_like_total"))) is not None:
+        r["reacoes"] = n
+    if (n := _numero(m.get("fb_reels_replay_count"))) is not None:
+        r["replays"] = n
     r.update(retencao(m.get("post_video_retention_graph"), duracao))
     return r
 
@@ -381,7 +399,34 @@ def _guardar(p: dict, v: dict, nums: dict, agora: int) -> None:
         atual["lido"] = agora
         if nums.get("views") is not None:
             c_val = atual.get("comments") or 0
-            atual["hist"] = (atual["hist"] + [[agora, nums["views"], c_val]])[-24:]
+            atual["hist"] = resumir_hist(atual["hist"] + [[agora, nums["views"], c_val]], atual["criado"], agora,
+                                         estado["config"].get("hist_dias_cheios", 3))
+
+
+HIST_TETO = 150             # 27/11/2026: readings kept per reel at most (the oldest daily summaries go first)
+HIST_INICIO_H = RESTRICAO_DIAS * 24  # the reel's first hours stay whole: subindo, the vigia and restricoes_suspeitas
+                                     # compare ages up to here with _views_na_idade (a daily point is too far apart)
+
+
+def resumir_hist(hist: list, criado: int, agora: int, dias_cheios: float = 3) -> list:
+    """27/11/2026: the whole curve of a reel, summarized instead of cut. Until now only the last 24 readings stayed
+    (`[-24:]`), so a reel lost its curve after 3 or 4 days. Now every reading of the last `dias_cheios` days and of the
+    reel's first HIST_INICIO_H stays; older ones keep only the last reading of each day. Over HIST_TETO, the oldest
+    daily summaries (outside the first hours) go first."""
+    pontos = sorted((x for x in hist if isinstance(x, list) and len(x) >= 2), key=lambda x: x[0])
+    corte, inicio = agora - dias_cheios * 86400, criado + HIST_INICIO_H * 3600
+    fixos, por_dia = [], {}
+    for x in pontos:
+        if x[0] >= corte or x[0] <= inicio:
+            fixos.append(x)
+        else:
+            por_dia[datetime.fromtimestamp(x[0]).date()] = x  # sorted, so the last one of the day wins
+    resumo = sorted(por_dia.values(), key=lambda x: x[0])
+    sobra = len(fixos) + len(resumo) - HIST_TETO
+    if sobra > 0:
+        resumo = resumo[sobra:]
+    out = sorted(fixos + resumo, key=lambda x: x[0])
+    return out[-HIST_TETO:]
 
 
 def _podar() -> None:
@@ -427,19 +472,158 @@ def _coletar_conta(p: dict, agora: int) -> int:
         _guardar(p, v, _ler(v, p["token"]), agora)
         _baixar_capa(f"fb:{v['id']}", v.get("capa_url"))
         n += 1
-    return n + _reler_fora_da_lista(p, listados, agora)
+    n += _reler_fora_da_lista(p, listados, agora)
+    _ler_pedidos(p, agora)
+    return n
+
+
+PEDIDOS_MIN_H = 12          # 27/11/2026: younger reels are left to the DM automation; the count starts here
+PEDIDOS_PAGINAS = 3         # pages of 100 comments read per reel in one collection
+PEDIDOS_HIST = 30           # (when, total) points kept in pedidos_hist
+_dm_cfg: dict = {"em": 0.0, "cfg": None}
+
+
+def _cfg_dm():
+    """dm_reserva's config (its words per language), or None where there is no dm_reserva.py (the Nuvem). Cached 10 min."""
+    if time.time() - _dm_cfg["em"] < 600:
+        return _dm_cfg["cfg"]
+    try:
+        import dm_reserva
+        cfg = dm_reserva.config(dm_reserva.carregar())
+    except Exception:
+        cfg = None
+    _dm_cfg.update(em=time.time(), cfg=cfg)
+    return cfg
+
+
+def _desligar_pedidos(motivo: str) -> None:
+    with lock:
+        if not estado["config"].get("pedidos_ativo"):
+            return
+        estado["config"]["pedidos_ativo"] = False
+        estado["config"]["pedidos_desligado"] = motivo
+    try:
+        _enviar_aviso(f"🔕 **Contagem de pedidos de link desligada**: a Meta recusou a leitura dos comentários ({motivo}). "
+                      "A coleta segue normal; para ligar de novo, ponha pedidos_ativo = true no radar.")
+    except Exception:
+        pass
+
+
+def _ler_pedidos(p: dict, agora: int) -> int:
+    """27/11/2026 (item 15): the real link requests of each reel, not every top-level comment ("linda", emoji, spam and
+    the Page's own answers count there). For new reels (not reposts) of PEDIDOS_MIN_H to pedidos_max_dias whose comment
+    total grew since the last count, only the new comments are read (newest first, stopping at the last one already
+    seen, at most PEDIDOS_PAGINAS pages) and the ones asking for the link counted with dm_reserva.pede_link, in the
+    Page's language. A permission refusal turns this off (pedidos_ativo) with a warning, never the collection. Returns
+    how many reels were read."""
+    cfg = estado["config"]
+    if not cfg.get("pedidos_ativo"):
+        return 0
+    dm = _cfg_dm()
+    if dm is None:
+        return 0
+    import dm_reserva
+    dest, maximo = f"fb:{p['id']}", (cfg.get("pedidos_max_dias") or 0) * 86400
+    with lock:
+        alvos = [(k, dict(q)) for k, q in estado["posts"].items() if q.get("dest") == dest and q.get("formato") not in REPOSTS
+                 and PEDIDOS_MIN_H * 3600 <= agora - q["criado"] <= maximo and q.get("comments") is not None
+                 and q["comments"] > ((q.get("pedidos_ate") or {}).get("total") or 0)]
+    if not alvos:
+        return 0
+    idioma, lidos = _idiomas_dest().get(dest, "en"), 0
+    for k, q in alvos:
+        ate = q.get("pedidos_ate") or {}
+        novos, primeiro, chegou, depois = 0, None, False, None
+        try:
+            for _ in range(PEDIDOS_PAGINAS):
+                time.sleep(PAUSA_S)
+                params = {"fields": "id,message,created_time,from", "filter": "stream",
+                          "order": "reverse_chronological", "limit": 100}
+                if depois:
+                    params["after"] = depois
+                r = graph("GET", f"{q['id']}/comments", p["token"], **params)
+                for c in r.get("data") or []:
+                    quando = _quando(c["created_time"]) if c.get("created_time") else 0
+                    if c.get("id") == ate.get("id") or (ate.get("em") and quando < ate["em"]):
+                        chegou = True
+                        break
+                    if primeiro is None:
+                        primeiro = {"id": c.get("id"), "em": quando}
+                    if str((c.get("from") or {}).get("id") or "") == str(p["id"]):
+                        continue  # the Page's own answers
+                    if dm_reserva.pede_link(c.get("message") or "", idioma, dm):
+                        novos += 1
+                depois = ((r.get("paging") or {}).get("cursors") or {}).get("after")
+                if chegou or not depois or not (r.get("paging") or {}).get("next"):
+                    chegou = True
+                    break
+        except GraphError as e:
+            if e.bloqueio:
+                raise
+            if e.code == "rede":
+                return lidos  # the next collection tries again; the reels were already read
+            if _falta_permissao(e) or e.code in (10, 200, 283):  # 10/200/283: Meta's permission errors
+                _desligar_pedidos(str(e)[:160])
+                return lidos
+            continue  # deleted or hidden reel
+        lidos += 1
+        with lock:
+            atual = estado["posts"].get(k)
+            if atual is None:
+                continue
+            atual["pedidos"] = int(atual.get("pedidos") or 0) + novos
+            marca = primeiro or {k2: ate[k2] for k2 in ("id", "em") if k2 in ate}
+            atual["pedidos_ate"] = {**marca, "total": q["comments"], "lido": agora}
+            if not chegou:
+                atual["pedidos_parcial"] = True  # more new comments than PEDIDOS_PAGINAS pages: the count is a floor
+            atual["pedidos_hist"] = (list(atual.get("pedidos_hist") or []) + [[agora, atual["pedidos"]]])[-PEDIDOS_HIST:]
+    return lidos
+
+
+RELER_DIA_H = 20            # 27/11/2026: "once a day" for a reel of 14 to reler_ate_dias still growing (collections
+RELER_SEMANA_H = 7 * 24 - 4  # fall at fixed times, so a full 24h would slide a slot every day); "once a week" otherwise
+RELER_MAX_COLETA = 15       # rereads of reels older than CONGELADO_DIAS per Page per collection: the first collection
+                            # after this change found ~1.700 of them, so they are spread over a few collections
+
+
+def _crescendo(q: dict, pct: float) -> bool:
+    """The reel gained pct% or more views between its last two readings."""
+    h = [x for x in (q.get("hist") or []) if len(x) >= 2 and x[1] is not None]
+    return len(h) >= 2 and h[-2][1] > 0 and (h[-1][1] - h[-2][1]) * 100 >= pct * h[-2][1]
+
+
+def _espera_fora(q: dict, agora: int, cfg: dict) -> float | None:
+    """Hours to wait before reading again a reel out of Meta's list, or None when it is never read again. 27/11/2026:
+    a reel older than CONGELADO_DIAS used to freeze for good; now up to reler_ate_dias it is read once a day while it
+    grows reler_crescendo_pct% or more between readings (Facebook sometimes pushes an old reel again), else weekly."""
+    idade = agora - q["criado"]
+    if idade <= FORA_LISTA_DIAS * 86400:
+        return FORA_LISTA_H
+    if idade <= CONGELADO_DIAS * 86400:
+        return FORA_LISTA_VELHO_H
+    if idade > (cfg.get("reler_ate_dias") or 0) * 86400:
+        return None
+    return RELER_DIA_H if _crescendo(q, cfg.get("reler_crescendo_pct", 5)) else RELER_SEMANA_H
 
 
 def _reler_fora_da_lista(p: dict, listados: set, agora: int) -> int:
     """The Page's videos that already left Meta's list of its latest reels: a late hit would freeze where it was."""
     n = 0
     with lock:
-        fora = [(k, dict(q)) for k, q in estado["posts"].items() if q["dest"] == f"fb:{p['id']}" and k not in listados
-                and agora - q["criado"] <= CONGELADO_DIAS * 86400]
+        cfg = estado["config"]
+        fora = [(k, dict(q)) for k, q in estado["posts"].items() if q["dest"] == f"fb:{p['id']}" and k not in listados]
+    devidos, velhos = [], []
     for k, q in fora:
-        espera = FORA_LISTA_H if agora - q["criado"] <= FORA_LISTA_DIAS * 86400 else FORA_LISTA_VELHO_H
-        if agora - q.get("lido", 0) < espera * 3600:
+        espera = _espera_fora(q, agora, cfg)
+        if espera is None or agora - q.get("lido", 0) < espera * 3600:
             continue
+        if agora - q["criado"] <= CONGELADO_DIAS * 86400:
+            devidos.append((k, q))
+        else:
+            velhos.append((k, q))
+    # growing ones first, then the ones read longest ago
+    velhos.sort(key=lambda kq: (not _crescendo(kq[1], cfg.get("reler_crescendo_pct", 5)), kq[1].get("lido", 0)))
+    for k, q in devidos + velhos[:RELER_MAX_COLETA]:
         time.sleep(PAUSA_S)
         try:
             nums = _ler({"id": q["id"]}, p["token"])
@@ -514,6 +698,8 @@ def coletar() -> str:
                     st["perfis_bloq"][perfil]["puladas"].append(nome)
                     st["feitas"] += 1
                     estado["progresso"].update(feitas=st["feitas"])
+                    _marcar_saude(p["id"], agora, f"perfil {st['perfis_bloq'][perfil]['rotulo']} com o app bloqueado "
+                                                  f"pela Meta: {st['perfis_bloq'][perfil]['msg']}")
                     return
             with trava:
                 st["lendo"].append(nome)
@@ -523,7 +709,9 @@ def coletar() -> str:
                 with trava:
                     st["lidos"] += n
                     st["seguidas"] = 0
+                _marcar_saude(p["id"], agora)
             except GraphError as e:
+                _marcar_saude(p["id"], agora, str(e))
                 with trava:
                     if e.bloqueio and perfil:
                         bl = st["perfis_bloq"].setdefault(perfil, {"rotulo": p.get("perfil_rotulo") or perfil,
@@ -566,6 +754,78 @@ def coletar() -> str:
         _coleta.release()
 
 
+def _marcar_saude(pid: str, agora: int, erro: str | None = None) -> None:
+    """27/11/2026 (item 12): the last good reading and the last error of each Page. A good reading clears the warning,
+    so a Page that comes back and falls again warns again."""
+    with lock:
+        s = estado.setdefault("saude", {}).setdefault(str(pid), {"ok_em": 0, "erro": "", "erro_em": 0, "avisado_em": 0,
+                                                                 "desde": agora})
+        if erro is None:
+            s.update(ok_em=agora, erro="", avisado_em=0)
+        else:
+            s.update(erro=str(erro)[:300], erro_em=agora)
+
+
+def _paginas_ativas(S: dict | None, conectadas: list[dict]) -> set[str]:
+    """Meta ids of the active Pages: matched in the Roleta and not paused there; every connected one without a Roleta
+    (the same rule as operacao_dados' DM list)."""
+    if S:
+        return {str(fb) for pg, fb in roleta.casar_paginas(S, conectadas).items()
+                if not (S.get("paginas", {}).get(pg) or {}).get("pausada")}
+    return {str(p.get("id")) for p in conectadas if p.get("id")}
+
+
+def sem_leitura(agora: int, S: dict | None = None, conectadas: list[dict] | None = None) -> list[dict]:
+    """Active Pages with no good reading for saude_alerta_h or more, the oldest first: {pid, nome, horas, erro, avisado}.
+    The age counts from the last good reading, or from the first try when there never was one."""
+    if conectadas is None:
+        conectadas = postagem.contas().get("paginas", [])
+    if S is None:
+        with postagem.roleta_lock:
+            S = postagem.roleta_dados()
+    limite = (estado["config"].get("saude_alerta_h") or 0) * 3600
+    if not limite:
+        return []
+    nomes = {str(p.get("id")): str(p.get("nome") or p.get("id")).strip() for p in conectadas if p.get("id")}
+    out = []
+    with lock:
+        saude = dict(estado.get("saude") or {})
+    for pid in _paginas_ativas(S, conectadas):
+        s = saude.get(pid)
+        if not s or pid not in nomes:
+            continue
+        desde = s.get("ok_em") or s.get("desde") or 0
+        if desde and agora - desde >= limite:
+            out.append({"pid": pid, "nome": nomes[pid], "horas": int((agora - desde) // 3600), "erro": s.get("erro") or "",
+                        "avisado": bool(s.get("avisado_em"))})
+    return sorted(out, key=lambda x: (-x["horas"], x["nome"].lower()))
+
+
+def _tempo(horas: int) -> str:
+    return f"{horas // 24}d" if horas >= 48 else f"{horas}h"
+
+
+def _avisar_saude(agora: int | None = None) -> int:
+    """After a collection: one Discord warning for the active Pages that just passed saude_alerta_h without a good
+    reading. Each Page is told once; it is told again only after a good reading and a new fall."""
+    agora = agora or int(time.time())
+    novas = [x for x in sem_leitura(agora) if not x["avisado"]]
+    if not novas:
+        return 0
+    h = estado["config"].get("saude_alerta_h")
+    texto = (f"📡 **{len(novas)} Página(s) ativa(s) sem leitura boa há mais de {h}h**: o radar não sabe como elas estão. "
+             + "; ".join(f"**{x['nome']}** ({_tempo(x['horas'])}" + (f": {_curto(x['erro'], 90)}" if x["erro"] else "") + ")"
+                         for x in novas))
+    if not _enviar_aviso(texto):
+        return 0
+    with lock:
+        for x in novas:
+            if s := estado["saude"].get(x["pid"]):
+                s["avisado_em"] = agora
+        _salvar()
+    return len(novas)
+
+
 def _fechar(lidos: int) -> str:
     _podar()
     with lock:
@@ -573,6 +833,10 @@ def _fechar(lidos: int) -> str:
             estado["ultima_coleta"] = int(time.time())
         _salvar()
     avisados = avisar()
+    try:
+        _avisar_saude()
+    except Exception as e:  # the collection itself went fine
+        estado["erro"] = f"Erro interno do radar (saúde das Páginas): {e}"
     try:
         _depois_da_coleta()
     except Exception as e:  # the collection itself went fine
@@ -717,6 +981,11 @@ def analisar(posts: dict, cfg: dict, agora: int) -> tuple[list[dict], list[dict]
                            "mediana": base, "score": score, "score_copy": score, "faixa": faixa, "motivo": motivo,
                            "shares": p.get("shares"), "comments": p.get("comments"), "taxa_comm": taxa_comm,
                            "ganho_comments_24h": _ganho_comentarios_24h(p, agora),
+                           # 27/11/2026 (items 9 and 15): kept and shown, nothing decides on them yet
+                           "alcance": p.get("alcance"), "reacoes": p.get("reacoes"), "replays": p.get("replays"),
+                           "pedidos": p.get("pedidos"),
+                           "pedidos_mil": round(1000 * p["pedidos"] / views_v, 2)
+                           if p.get("pedidos") is not None and views_v >= 100 else None,
                            "qualidade": _vezes(_eng(p), base_eng),
                            "shares_x": _vezes(p["shares"] / p["views"], base_comp)
                            if p.get("shares") is not None and p["views"] else None})
@@ -1126,8 +1395,14 @@ def avatares_na_roleta(S: dict | None, idioma: str = "en") -> dict[str, dict]:
 def _views_na_idade(p: dict, horas: float) -> float | None:
     """A video's views when it was that old, between the two readings around that moment; the post itself counts as
     a reading of zero. Supports both [t, v] and [t, v, c] hist points."""
-    alvo = p["criado"] + horas * 3600
-    pontos = sorted([[p["criado"], 0]] + [[x[0], x[1]] for x in (p.get("hist") or []) if len(x) >= 2])
+    return _hist_em(p, p["criado"] + horas * 3600)
+
+
+def _hist_em(p: dict, alvo: float, campo: int = 1) -> float | None:
+    """27/11/2026: the reel's views (campo=1) or comments (campo=2) at a moment, between the two readings around it
+    (the post counts as a reading of zero), or None when they are more than CEDO_FOLGA_H apart."""
+    pontos = sorted([[p["criado"], 0]] + [[x[0], x[campo]] for x in (p.get("hist") or [])
+                                          if len(x) > campo and x[campo] is not None])
     antes = [x for x in pontos if x[0] <= alvo]
     depois = [x for x in pontos if x[0] >= alvo]
     if not antes or not depois or depois[0][0] - antes[-1][0] > CEDO_FOLGA_H * 3600:
@@ -1178,7 +1453,9 @@ def subindo(posts: dict, cfg: dict, agora: int, vigia_rapido: bool = False) -> l
         posts, ganhos = _com_vigia(posts, agora)
         avisados = (estado.get("vigia") or {}).get("avisados") or {}
     for dest, lista in _grupos(posts).items():
-        maduros = _maduros(lista, agora)
+        # 27/11/2026: the age base counts new videos only, as analisar and the vigia do: a strong repost inflated the
+        # normal and hid a new video taking off
+        maduros = [q for q in _maduros(lista, agora) if q.get("formato") not in REPOSTS]
         if len(maduros[:MAX_POSTS]) < cfg["min_posts"]:
             continue
         final = _mediana_robusta(maduros[:MAX_POSTS]) or 1.0
@@ -1279,23 +1556,25 @@ def _fracos_na_roda(fracos: dict, S: dict | None, idioma: str = "en") -> dict[st
 
 
 def _ganho_24h(p: dict, agora: int) -> int | None:
-    """Views in the last 24 hours: a newer video has all of its own; an older one needs a reading from about a day ago
-    (18 hours or more), or its total would pass as a day's growth."""
+    """Views in the last 24 hours: a newer video has all of its own; an older one needs its views at exactly 24 hours
+    ago, between two readings at most CEDO_FOLGA_H apart, or its total would pass as a day's growth. 27/11/2026: it
+    used the last reading 18 hours old or more, so "24h" could cover 30h."""
     if agora - p["criado"] <= 86400:
         return p["views"]
-    antigas = [x[1] for x in (p.get("hist") or []) if len(x) >= 2 and x[0] <= agora - 18 * 3600]
-    return p["views"] - antigas[-1] if antigas else None
+    antes = _hist_em(p, agora - 86400)
+    return int(round(p["views"] - antes)) if antes is not None else None
 
 
 def _ganho_comentarios_24h(p: dict, agora: int) -> int | None:
-    """Comments gained in the last 24 hours (when 3-tuple hist is available or video is <24h old)."""
+    """Comments gained in the last 24 hours, interpolated at exactly 24 hours ago like _ganho_24h (needs the
+    3-tuple hist), or all of them for a video younger than 24h."""
     c_atual = p.get("comments")
     if c_atual is None:
         return None
     if agora - p["criado"] <= 86400:
         return c_atual
-    antigas = [x[2] for x in (p.get("hist") or []) if len(x) >= 3 and x[0] <= agora - 18 * 3600]
-    return max(0, c_atual - antigas[-1]) if antigas else None
+    antes = _hist_em(p, agora - 86400, campo=2)
+    return max(0, int(round(c_atual - antes))) if antes is not None else None
 
 
 def virais_24h(coleta: int) -> list[dict]:
@@ -2120,6 +2399,7 @@ def relatorio_dados(agora: int) -> dict | None:
     linha = lambda s, texto: {"nome": nome(s["pg"]), "regra": texto, "views": s["views"], "link": s["link"]}
     return {"agora": agora, "coleta": coleta, "fase3": fase3, "fase2": fase2, "pausadas": pausadas, "virais": virais_24h(coleta),
             "meta": postagem.fila.get("tokens_caidos"), "operacao": operacao_dados(S, conectadas),
+            "sem_leitura": sem_leitura(agora, S, conectadas), "sem_pg": _sem_pg(),  # 27/11/2026
             "restricoes": [linha(s, f"suspeita de restrição: views caíram {s['queda']}%") for s in sugeridas
                            if s["tipo"] == "restricao" and s.get("pg")],
             "voltar": [linha(s, f"Fase {s['de']} para Fase {s['para']} · views caíram {s['queda']}% ({_num(s['antes'])} para {_num(s['agora'])} de mediana)")
@@ -2172,6 +2452,30 @@ def operacao_dados(S: dict | None, conectadas: list[dict]) -> dict:
             "perfis_bloqueados": sorted(bloqueados, key=lambda x: x["rotulo"].lower()), "sem_dm": sem_dm}
 
 
+def _sem_pg() -> dict | None:
+    """27/11/2026 (item 11): sales and checkouts of the 001 with no ?pg= in the last 7 days, from vendas001.sem_pg.
+    Imported here (vendas001 imports the radar), and nothing when it is missing (the Nuvem) or fails."""
+    try:
+        import vendas001
+        r = vendas001.sem_pg(dias=7)
+        total, sem = int(r.get("total") or 0), int(r.get("sem_pg") or 0)
+    except Exception:
+        return None
+    return {"total": total, "sem_pg": sem, "pct": round(100 * sem / total)} if total > 0 else None
+
+
+def _blocos_medicao(d: dict) -> list[str]:
+    """27/11/2026: the Pages the radar could not read (item 12) and the sales without a Page (item 11)."""
+    out = []
+    if sem := d.get("sem_leitura"):
+        h = estado["config"].get("saude_alerta_h")
+        out.append(f"📡 **Páginas sem leitura há mais de {h}h:** "
+                   + ", ".join(f"{x['nome']} ({_tempo(x['horas'])})" for x in sem))
+    if s := d.get("sem_pg"):
+        out.append(f"🔗 **Vendas sem Página (sem ?pg=) nos últimos 7 dias:** {s['pct']}% ({s['sem_pg']} de {s['total']})")
+    return out
+
+
 def _entre_parenteses(*partes: str) -> str:
     partes = [p for p in partes if p]
     return f" ({' · '.join(partes)})" if partes else ""
@@ -2203,6 +2507,10 @@ def _html_operacao(op: dict | None) -> str:
     return html + (f'<h2 class="pend">Conferir a DM: Páginas ativas sem DM conferida</h2><p>{escape(", ".join(dm))}</p>' if dm else "")
 
 
+def _html_medicao(d: dict) -> str:
+    return "".join(f'<p class="alerta">{re.sub(r"[*][*](.+?)[*][*]", r"<b>\1</b>", escape(a))}</p>' for a in _blocos_medicao(d))
+
+
 def _extra_relatorio(f, agora: int) -> tuple[list[str], str]:
     try:
         return f(agora) or ([], "")
@@ -2223,6 +2531,7 @@ def relatorio_blocos(agora: int) -> list[str]:
     return [f"📋 **Relatório da manhã** ({datetime.fromtimestamp(agora):%d/%m}) · números lidos em {datetime.fromtimestamp(d['coleta']):%d/%m às %H:%M}",
             *(["⚠️ **Conexão com a Meta caída:** os números abaixo podem estar atrasados."] if d["meta"] else []),
             *_blocos_alertas(d.get("operacao") or {}),  # 27/11/2026
+            *_blocos_medicao(d),
             # 14/11/2026: with the Pages on Repostagem the phase sections only said "Nenhuma Página nesta fase"
             *(["\n🔒 **FASE 3: avatar fixo, uma copy, 3 vídeos por dia (variações do viral)**", *([_bloco_pagina(*x) for x in d["fase3"]] or vazio)]
               if d["fase3"] or not RELATORIO_EXTRA else []),
@@ -2279,6 +2588,7 @@ tr {{ break-inside: avoid; }} td a {{ color: #1d4ed8; white-space: nowrap; }} td
 <p class="sub">{datetime.fromtimestamp(d["agora"]):%d/%m/%Y} · números lidos em {datetime.fromtimestamp(d["coleta"]):%d/%m às %H:%M}</p>
 {'<p class="alerta">Conexão com a Meta caída: os números abaixo podem estar atrasados.</p>' if d["meta"] else ""}
 {_html_operacao(d.get("operacao"))}
+{_html_medicao(d)}
 {f'<h2 class="f3">Fase 3: avatar fixo, uma copy, 3 vídeos por dia (variações do viral)</h2>{_html_paginas(d["fase3"])}' if d["fase3"] or not RELATORIO_EXTRA else ""}
 {f'<h2 class="f2">Fase 2: manter o formato, uma copy, 1 vídeo de cada um dos 3 avatares por dia</h2>{_html_paginas(d["fase2"])}' if d["fase2"] or not RELATORIO_EXTRA else ""}
 {"".join(_extra_relatorio(f, d["agora"])[1] for f in RELATORIO_EXTRA)}
@@ -2366,6 +2676,7 @@ def relatorio_nuvem_blocos(agora: int) -> list[str]:
             "O PC está desligado: esta é a versão curta. O relatório completo (Repostagem e Spy) sai quando o PC ligar.",
             *(["⚠️ **Conexão com a Meta caída:** os números abaixo podem estar atrasados."] if d["meta"] else []),
             *_blocos_alertas(op),
+            *_blocos_medicao(d),
             *([f"🚨 {texto(p)}" for p in d.get("restricoes") or []]),
             f"\n📈 **Views nas últimas 24h:** {_num(sum(ganhos))} em {len(ganhos)} vídeo(s)"
             + (f" · {len(d['virais'])} viralizaram" if d["virais"] else ""),
@@ -2507,6 +2818,95 @@ def _sugestoes_agora(agora: int) -> list[dict]:
     return _fases_agora(agora)[0]
 
 
+# 27/11/2026 (item 18 da análise Zerum × Kakashi): projeção de views de 24h e 7 dias de um reel de 2h a 24h, pela curva
+# típica do idioma (metricas.curva_tipica: mediana das views na idade h ÷ views com 24h, inéditos dos últimos 30 dias).
+# A curva percorre todos os posts do mês, então é feita em segundo plano e guardada por idioma por CURVA_CACHE_S: a aba
+# nunca espera por ela (na primeira vez a projeção só não vem).
+CURVA_CACHE_S = 3600
+PROJECAO_MIN_H, PROJECAO_MAX_H = 2, 24
+_cache_curva: dict[str, tuple[float, dict | None]] = {}
+_curva_calc = threading.Lock()
+_curva_rodando: set[str] = set()
+
+
+def _calcular_curva(lang: str, agora: int | None = None) -> dict | None:
+    """Calcula (e guarda) a curva típica de um idioma agora."""
+    import metricas  # import tardio: metricas importa faixa_dia
+    agora = int(agora or time.time())
+    idiomas_d = _idiomas_dest()
+    with lock:
+        posts = dict(estado["posts"])
+    curva = metricas.curva_tipica(posts, idioma=lang, agora=agora, idioma_dest=idiomas_d)
+    _cache_curva[lang] = (agora, curva)
+    return curva
+
+
+def curva_do_idioma(lang: str, agora: int | None = None) -> dict | None:
+    """A curva típica guardada do idioma; vencida ou ausente, pede o cálculo em segundo plano e devolve a que houver
+    (None na primeira vez)."""
+    agora = int(agora or time.time())
+    em, curva = _cache_curva.get(lang, (0, None))
+    if agora - em >= CURVA_CACHE_S:
+        with _curva_calc:
+            pedir = lang not in _curva_rodando
+            _curva_rodando.add(lang)
+        if pedir:
+            def rodar():
+                try:
+                    _calcular_curva(lang)
+                except Exception:
+                    # sem tentar de novo a cada chamada: a próxima tentativa é daqui a 5 min
+                    _cache_curva[lang] = (int(time.time()) - CURVA_CACHE_S + 300, _cache_curva.get(lang, (0, None))[1])
+                finally:
+                    with _curva_calc:
+                        _curva_rodando.discard(lang)
+            threading.Thread(target=rodar, daemon=True, name=f"curva-{lang}").start()
+    return curva
+
+
+def _projetar(post: dict, lang: str, agora: int) -> dict | None:
+    """metricas.projetar com a curva do idioma: {"idade_h", "views", "v24", "v7d", "faixa": [lo, hi], "faixa_7d",
+    "amostras"} ou None (fora de 2h a 24h, sem leitura ou sem curva ainda)."""
+    curva = curva_do_idioma(lang, agora)
+    if not curva:
+        return None
+    import metricas
+    pr = metricas.projetar(post, curva, agora=agora)
+    return {**pr, "amostras": curva.get("amostras_24h")} if pr else None
+
+
+def _projetar_subindo(itens: list[dict], posts: dict, agora: int) -> None:
+    """Anexa `projecao` a cada item do Subindo agora (o hist vem do post do radar; views e hora da leitura, do item,
+    que já tem a leitura do vigia rápido)."""
+    for s in itens:
+        try:
+            p = posts.get(s.get("key")) or {}
+            s["projecao"] = _projetar({"criado": s.get("criado"), "hist": p.get("hist") or [], "lido": s.get("lido"),
+                                       "views": s.get("views")}, s.get("idioma") or "en", agora)
+        except Exception:
+            s["projecao"] = None
+
+
+def projecoes(agora: int | None = None) -> dict[str, dict]:
+    """Projeção de todos os reels de 2h a 24h, por key (com a leitura do vigia rápido quando houver): para a página da
+    Repostagem mostrar "deve fechar ~X com 24h" num destaque ou repost novo (/api/radar/projecoes)."""
+    agora = int(agora or time.time())
+    idiomas_d = _idiomas_dest()
+    with lock:
+        jovens = {k: dict(p, key=k) for k, p in estado["posts"].items()
+                  if p.get("criado") and PROJECAO_MIN_H * 3600 <= agora - p["criado"] < PROJECAO_MAX_H * 3600}
+        jovens, _ = _com_vigia(jovens, agora)
+    out = {}
+    for k, p in jovens.items():
+        if p.get("criado") and agora - p["criado"] < PROJECAO_MAX_H * 3600:
+            try:
+                if pr := _projetar(p, idiomas_d.get(p.get("dest"), "en"), agora):
+                    out[k] = pr
+            except Exception:
+                continue
+    return out
+
+
 def publico(idioma: str | None = None) -> dict:
     agora = int(time.time())
     lang_f = idioma if idioma in IDIOMAS else None
@@ -2590,6 +2990,14 @@ def publico(idioma: str | None = None) -> dict:
         r["roleta"] = na_roleta.get(str(r["chave"]))
         r["campeoes"] = camp_av[str(r["chave"])]
     res["avatares_ativos"] = sum(1 for v in na_roleta.values() if v["ativo"])
+    try:  # 27/11/2026 (item 18): projeção de 24h/7d em cada reel do Subindo agora; nunca derruba a aba
+        _projetar_subindo(res["subindo"], posts_src, agora)
+    except Exception:
+        pass
+    try:  # 27/11/2026 (item 12): the tab shows it later; never takes the tab down
+        res["sem_leitura"] = sem_leitura(agora)
+    except Exception:
+        res["sem_leitura"] = []
     return res
 
 
@@ -3237,6 +3645,7 @@ def ligar_geracao(indice: list[dict], linhas: list[dict], idioma: str, cfg: dict
         julgado = bool(reel) and agora - reel["criado"] >= MADURO_H * 3600 and reel["motivo"] != "poucos dados"
         out.append({**g, "reel": reel["key"] if reel else None, "pagina": reel["pagina"] if reel else None,
                     "views": (reel["views"] or 0) if reel else None, "comments": reel.get("comments") if reel else None,
+                    "score": reel.get("score") if reel else None,  # 27/11/2026 (item 17): o teste da Geração compara scores
                     "postado": bool(reel), "julgado": julgado, "bom": julgado and bool(bom(reel))})
     return out
 
@@ -3327,8 +3736,27 @@ def ranking_geracao(ligados: list[dict]) -> dict:
                            "views_total": sum(g["views"] for g in lista), "bons": bons,
                            "pct_bons": round(100 * bons / len(lista)), "pequena": len(lista) < AMOSTRA_PEQUENA})
         linhas.sort(key=lambda r: (_ordem_grupo(campo, r["valor"]), -r["videos"]))
-        dims.append({"campo": campo, "nome": nome, "grupos": linhas, "comparavel": len(linhas) >= 2})
+        dims.append({"campo": campo, "nome": nome, "grupos": linhas, "comparavel": len(linhas) >= 2,
+                     "estatistica": _estatistica_dimensao(grupos) if len(linhas) >= 2 else None})
     return {"videos": len(jul), "com_geracao": sum(1 for g in ligados if g.get("geracao")), "dimensoes": dims}
+
+
+GERACAO_BOOT = 1000          # reamostras do teste da Geração por dimensão (item 17); a página refaz a conta a cada 2 min
+
+
+def _estatistica_dimensao(grupos: dict[str, list]) -> dict | None:
+    """27/11/2026 (item 17 da análise Zerum × Kakashi): o grupo de maior mediana contra o 2º, por bootstrap da
+    diferença das medianas do score (metricas.comparar_dimensao), com o texto para a tela ("O grupo X é melhor com N%
+    de confiança" / "faltam ~K vídeos por grupo"). Semente fixa: o texto não muda a cada atualização com os mesmos
+    vídeos. Sem score em algum vídeo (dado antigo), compara as views. Só informa: nada decide sozinho. None se falhar."""
+    try:
+        import metricas  # import tardio: metricas importa faixa_dia
+        campo = "score" if all(g.get("score") is not None for lista in grupos.values() for g in lista) else "views"
+        r = metricas.comparar_dimensao({v: [g[campo] for g in lista if g.get(campo) is not None]
+                                        for v, lista in grupos.items()}, n_boot=GERACAO_BOOT, seed=0)
+        return {**r, "base": campo}
+    except Exception:
+        return None
 
 
 def limitar(pcts: dict[str, float], teto: float = MIX_TETO, piso: float = MIX_PISO) -> dict[str, float]:
@@ -3492,21 +3920,35 @@ def mix_producao(idioma: str, dias: int = MIX_DIAS, agora: int | None = None, va
 _cache_producao: dict = {}
 
 
-def vendas_do_idioma(lang: str) -> dict | None:
+def _analise_001() -> dict | None:
+    """vendas001.analisar_dados dos dados da 001 em memória; None sem dados (ou sem o módulo, na Nuvem)."""
+    try:
+        import vendas001  # import tardio: vendas001 importa o radar
+    except Exception:
+        return None
+    dados = vendas001.estado.get("dados")
+    return vendas001.analisar_dados(dados) if dados else None
+
+
+def _pagina_001_do_idioma(pg: dict, lang: str) -> bool:
+    """Uma Página da 001 entra no idioma da Página do Kakashi casada; sem casamento, só no inglês (para não sumir)."""
+    kk = pg.get("kakashi") or {}
+    return idiomas.norm(kk.get("idioma")) == lang if kk else lang == "en"
+
+
+def vendas_do_idioma(lang: str, an: dict | None = None) -> dict | None:
     """Item 6 (27/11/2026): vendas da 001 por Página do Facebook (o ?pg= do link, campo s3, já casado com a Página do
     Kakashi por vendas001) e por copy quando o ?pg= traz "-c<número>" (links da DM de reserva). None sem dados da 001.
-    Serve para o "campeão pelo dinheiro": a aba Produção mostra quem vende, ao lado de quem tem views."""
-    import vendas001  # import tardio: vendas001 importa o radar
-    dados = vendas001.estado.get("dados")
-    if not dados:
+    Serve para o "campeão pelo dinheiro": a aba Produção mostra quem vende, ao lado de quem tem views.
+    `an` = a análise da 001 já feita (producao passa a mesma para o por mil views); sem ela, analisa aqui."""
+    if an is None:
+        an = _analise_001()
+    if not an:
         return None
-    an = vendas001.analisar_dados(dados)
     por_pagina, por_copy = [], {}
     for pg in an.get("por_pagina") or []:
         kk = pg.get("kakashi") or {}
-        if kk and idiomas.norm(kk.get("idioma")) != lang:
-            continue
-        if not kk and lang != "en":  # sem casamento: fica só na lista do inglês, para não sumir
+        if not _pagina_001_do_idioma(pg, lang):
             continue
         per = pg.get("por_periodo") or {}
         d30, tot = per.get("d30") or {}, per.get("total") or {}
@@ -3515,7 +3957,8 @@ def vendas_do_idioma(lang: str) -> dict | None:
                            "checkouts_30d": d30.get("checkout", 0), "vendas_total": tot.get("vendas", 0),
                            "comissao_total": round(tot.get("comissao", 0.0), 2)})
         if m := re.search(r"-c(\d+)$", str(pg.get("slug") or "")):
-            t = por_copy.setdefault(f"copy{m.group(1)}", {"copy": f"copy{m.group(1)}", "vendas_total": 0, "comissao_total": 0.0})
+            nome = f"copy {int(m.group(1))}"  # a mesma chave do radar ("copy 25"), para cruzar com o resto
+            t = por_copy.setdefault(nome, {"copy": nome, "vendas_total": 0, "comissao_total": 0.0})
             t["vendas_total"] += tot.get("vendas", 0)
             t["comissao_total"] = round(t["comissao_total"] + tot.get("comissao", 0.0), 2)
     if not por_pagina:
@@ -3523,6 +3966,76 @@ def vendas_do_idioma(lang: str) -> dict | None:
     por_pagina.sort(key=lambda r: (-r["comissao_total"], -r["checkouts_30d"]))
     return {"desde": an.get("desde"), "por_pagina": por_pagina,
             "por_copy": sorted(por_copy.values(), key=lambda r: -r["comissao_total"])}
+
+
+POR_MIL_DIAS = 30           # item 10: janela do por mil views (a da 001 é a d30)
+
+
+def _repostagem_copias() -> dict | None:
+    """{"copies", "mp4s"} da Repostagem: da memória quando o painel roda (repostagem.estado); sem o módulo ou sem nada
+    carregado (Nuvem), do repostagem.json; None sem nenhum dos dois."""
+    try:
+        import repostagem  # import tardio: a Repostagem importa o radar
+        with repostagem.lock:
+            if repostagem.estado.get("copies") or repostagem.estado.get("mp4s"):
+                return {"copies": {k: dict(v) for k, v in (repostagem.estado.get("copies") or {}).items()},
+                        "mp4s": {k: dict(m) for k, m in (repostagem.estado.get("mp4s") or {}).items()}}
+    except Exception:
+        pass
+    d = postagem._load(postagem.DIR / "repostagem.json", None)
+    return d if isinstance(d, dict) else None
+
+
+def fontes_do_idioma(lang: str, linhas: list[dict], cfg: dict) -> dict:
+    """27/11/2026 (item 21): taxa de destaque por fonte de copy (sua, derivada, Spy, sem fonte) nos vídeos do idioma,
+    com o corte de vídeo bom do radar e só os campeões da Repostagem nas Páginas do idioma. A sugestão de proporção é
+    só texto: nada muda sozinho (a proporção segue a regra da Repostagem até o usuário decidir)."""
+    import metricas  # import tardio: metricas importa faixa_dia
+    rep = _repostagem_copias() or {}
+    idiomas_d = _idiomas_dest()
+    mp4s = {k: m for k, m in (rep.get("mp4s") or {}).items()
+            if isinstance(m, dict) and idiomas_d.get(m.get("dest"), "en") == lang}
+    return metricas.taxa_por_fonte({"copies": rep.get("copies") or {}, "mp4s": mp4s}, linhas, _bom(cfg),
+                                   criativos=cfg.get("criativos") or {})
+
+
+def por_mil_do_idioma(lang: str, posts: dict, an: dict | None, agora: int, dias: int = POR_MIL_DIAS) -> dict | None:
+    """27/11/2026 (item 10): visitas por mil views, checkouts por mil visitas e comissão por mil views, por Página e por
+    copy, nos últimos `dias` dias (metricas.por_mil_views sobre a série diária × a 001, janela d30).
+
+    Só as Páginas do idioma: as da série pelo idioma gravado nela, as da 001 pela Página casada (sem casamento, no
+    inglês, como vendas_do_idioma). As copies são as mesmas em todos os idiomas, e a série soma as views delas juntas;
+    por isso as views de cada copy aqui são as que os reels do idioma ganharam na janela (mesma curva da série).
+    None quando não há nem série nem 001. Campos extras: "tem_001", "base_copies"."""
+    import metricas  # import tardio
+    serie = metricas.ler_serie(postagem.DIR / metricas.ARQUIVO.name)
+    filtrada = {}
+    for c, d in (serie.get("dias") or {}).items():
+        if isinstance(d, dict):
+            filtrada[c] = {"paginas": {pid: pg for pid, pg in (d.get("paginas") or {}).items()
+                                       if isinstance(pg, dict) and idiomas.norm(pg.get("idioma")) == lang}, "copies": {}}
+    hoje = metricas.dia_de(agora)
+    ini = metricas._inicio_ts(metricas._mais_dias(hoje, -(dias - 1)))
+    copies: dict[str, dict] = {}
+    for p in (posts or {}).values():
+        f = p.get("formato") or ""
+        if not SO_COPIA_RE.match(f) or not p.get("criado"):
+            continue
+        g = metricas._ganho(metricas._curva(p, 1), float(p["criado"]), ini, agora)
+        if g:
+            copies.setdefault(f, {"views": 0.0})["views"] += g
+    if copies:
+        filtrada.setdefault(hoje, {"paginas": {}, "copies": {}})["copies"] = copies
+    an_f = {**an, "por_pagina": [pg for pg in an.get("por_pagina") or []
+                                 if isinstance(pg, dict) and _pagina_001_do_idioma(pg, lang)]} if an else None
+    r = metricas.por_mil_views({"dias": filtrada}, an_f, dias=dias, agora=agora)
+    r["paginas"] = [x for x in r["paginas"] if idiomas.norm(x.get("idioma")) == lang]
+    r["copies"] = [x for x in r["copies"] if x["views"] or x["visitas"] or x["vendas"]]
+    if not r["paginas"] and not r["copies"]:
+        return None
+    r["tem_001"] = bool(an_f and an_f["por_pagina"])
+    r["base_copies"] = "views ganhas pelos reels do idioma na janela"
+    return r
 
 
 def producao(idioma: str | None, dias: int = MIX_DIAS) -> dict:
@@ -3546,10 +4059,21 @@ def producao(idioma: str | None, dias: int = MIX_DIAS) -> dict:
             res["gerados"] = len(ligados)
     except Exception as e:  # o mix continua valendo mesmo se a leitura da Clonagem falhar
         res["erro_geracao"] = f"{type(e).__name__}: {e}"
+    an = None
     try:  # 27/11/2026 (item 6): vendas por Página e por copy, quando houver CSV importado
-        res["vendas"] = vendas_do_idioma(lang)
+        an = _analise_001()
+        res["vendas"] = vendas_do_idioma(lang, an) if an else None
     except Exception as e:
         res["vendas"], res["erro_vendas"] = None, f"{type(e).__name__}: {e}"
+    # 27/11/2026 (itens 21 e 10 da análise Zerum × Kakashi): só mostram; nenhum muda a proporção nem o mix sozinho
+    try:
+        res["por_fonte"] = fontes_do_idioma(lang, base[2], base[1])
+    except Exception as e:
+        res["por_fonte"], res["erro_por_fonte"] = None, f"{type(e).__name__}: {e}"
+    try:
+        res["por_mil"] = por_mil_do_idioma(lang, base[0], an, agora)
+    except Exception as e:
+        res["por_mil"], res["erro_por_mil"] = None, f"{type(e).__name__}: {e}"
     _cache_producao.clear()
     _cache_producao[chave] = res
     return res
@@ -3592,6 +4116,11 @@ def get(h, path: str) -> None:
             return h.send_json(producao((q.get("idioma") or [""])[0].strip().lower()))
         except Exception as e:
             return h.send_json({"ok": False, "msg": f"Não consegui calcular a produção: {type(e).__name__}: {e}"}, 500)
+    if path == "/api/radar/projecoes":  # 27/11/2026 (item 18): para a página da Repostagem
+        try:
+            return h.send_json({"ok": True, "projecoes": projecoes()})
+        except Exception as e:
+            return h.send_json({"ok": False, "projecoes": {}, "msg": f"{type(e).__name__}: {e}"})
     if path == "/api/radar/relatorio.pdf":
         try:
             pdf = relatorio_pdf()

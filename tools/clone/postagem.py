@@ -2800,6 +2800,14 @@ def _limpar_postados() -> None:
                   and all(r.get("conf") in ("ok", "nao_conferivel") for r in i["resultados"].values())]
         for i in velhos:
             fila["itens"].remove(i)
+        # 27/11/2026: a Page that left Kakashi (not connected any more) with nothing of hers left in the queue stops
+        # being "sem acesso": there is nothing to wait for or check, and the mark would stay on the strip forever
+        conectadas = {pg["id"] for pg in contas().get("paginas", [])}
+        na_fila = {d.partition(":")[2] for i in fila["itens"] for d in i.get("destinos", [])}
+        reg = fila["config"].setdefault("sem_acesso", {})
+        for pid in [pid for pid in reg if pid not in conectadas and pid not in na_fila]:
+            del reg[pid]
+            _salvar()
         md5s = fila.setdefault("md5_paginas", {})
         for md5 in list(md5s):  # what went out more than MD5_GUARDA_DIAS ago is forgotten
             md5s[md5] = {p: t for p, t in md5s[md5].items() if t > agora - MD5_GUARDA_DIAS * 86400}
