@@ -2471,6 +2471,14 @@ def _postar_devidos() -> None:
             if not item or item["status"] != "agendado" or dest in item["resultados"]:
                 continue
             if novo := _respiro(item, dest, agora):
+                lim_item = _limite(dia_da_roleta(item.get("quando") or agora))
+                if novo > lim_item and not item["resultados"]:
+                    # 02/12/2026 (regra do usuário): adiar passaria das 10h30 da manhã; volta para rascunho
+                    item["status"] = "rascunho"
+                    _salvar()
+                    _log(f"Voltou para rascunho · {_nome_destino(dest)} · {item['nome']} · com 3h do ultimo video "
+                         f"passaria das {LIMITE_TXT} da manha")
+                    continue
                 if novo != item.get("quando"):
                     item["quando"] = novo
                     _cascata(item, pid)
@@ -2645,16 +2653,23 @@ def _cascata(item: dict, pid: str) -> int:
                         and any(d.partition(":")[2] == pid for d in o["destinos"])
                         and not (o["resultados"].get(dest) or o["resultados"].get(f"ig:{pid}"))),
                        key=lambda o: (o["quando"], o["id"]))
-    anterior, mudaram = item["quando"], 0
+    anterior, mudaram, voltaram = item["quando"], 0, 0
     for o in seguintes:
         if o["quando"] - anterior >= INTERVALO_PAGINA_S:
             break  # far enough: the ones after it already were
         novo = -(-int(anterior + INTERVALO_PAGINA_S) // 60) * 60
         if time.localtime(novo).tm_min == 0:
             novo += 2 * 60  # never on the hour
+        if novo > _limite(dia_da_roleta(o["quando"])):
+            # 02/12/2026 (regra do usuário): nada passa das 10h30 da manhã seguinte; sem horário, volta para rascunho
+            o["status"], voltaram = "rascunho", voltaram + 1
+            continue
         o["quando"], anterior, mudaram = novo, novo, mudaram + 1
     if mudaram:
         _log(f"{_nome_destino(dest)}: {mudaram} video(s) seguinte(s) andaram junto para manter 3h entre os videos")
+    if voltaram:
+        _log(f"{_nome_destino(dest)}: {voltaram} video(s) voltaram para rascunho: com 3h entre eles passariam das "
+             f"{LIMITE_TXT} da manha")
     return mudaram
 
 
@@ -4189,26 +4204,27 @@ def lote(body: dict) -> str:
     if passo < 15 * 60:
         raise Recusa("Deixe pelo menos 15 minutos entre um video e outro.")
     feitos, pulados, vez, fora_regra, confirmar = [], 0, {}, 0, 0
+    limite_lote = _limite(dia_da_roleta(inicio))  # nada do lote passa disso (10h30 da manhã seguinte ao dia do início)
     with lock:
         for item in sorted((i for i in fila["itens"] if i["status"] == "rascunho" and da_pagina(i)), key=lambda i: i["id"]):
             pg = item["destinos"][0].partition(":")[2] if item["destinos"] else ""
             desloc = 0 if not vez and pg not in vez else int(hashlib.md5(pg.encode()).hexdigest(), 16) % 27 * 60
             vez.setdefault(pg, [0, desloc])
             quando = inicio + vez[pg][1] + vez[pg][0] * passo
-            if (item.get("auto") and (item["quando"] or 0) > time.time() + 60 and roleta_dados()
-                    and not _mesmo_dia_roleta(item["quando"], quando)):
-                quando = item["quando"]  # a Roleta video keeps its own day: the avatar is on that Page only then
-            else:
-                vez[pg][0] += 1
+            vez[pg][0] += 1
+            # 02/12/2026 (regra do usuário): o lote usa o horário escolhido para TODOS os rascunhos, também os da
+            # Roleta de outro dia (antes eles ficavam no dia deles e foram agendados à tarde), e nunca passa do
+            # limite do dia em que o lote começa (10h30 da manhã seguinte). O que não cabe fica em rascunho.
             if not item["destinos"] or quando > time.time() + MAX_FUTURO_S:
                 pulados += 1
                 continue
             # 16/11/2026: 3h de todo vídeo da Página (inclusive os já postados) e nunca depois do limite do dia (desde
-            # 19/11, 6h da manhã seguinte); antes o lote só espaçava os vídeos dele e pôs 01h19 a 1h de um vídeo das 00h22
+            # 02/12, 10h30 da manhã seguinte); antes o lote só espaçava os vídeos dele e pôs 01h19 a 1h de um das 00h22
             ajustado = _espalhado(pg, int(quando), ignorar=item["id"])
             dia_aj = dia_da_roleta(ajustado) if ajustado else None
             # 27/11/2026: a new Page's ramp (_cota_total) counts here too
-            if not ajustado or (pg and len([x for x in _no_dia(pg, dia_aj) if x["id"] != item["id"]]) >= _cota_total(pg, dia_aj)):
+            if (not ajustado or ajustado > limite_lote
+                    or (pg and len([x for x in _no_dia(pg, dia_aj) if x["id"] != item["id"]]) >= _cota_total(pg, dia_aj))):
                 fora_regra += 1  # sem horário até o limite do dia, ou a Página já tem os 3 vídeos do dia
                 continue
             quando = ajustado
