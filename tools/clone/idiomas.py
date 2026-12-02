@@ -15,7 +15,10 @@ BANDEIRA = {"en": "🇺🇸", "es": "🇪🇸", "de": "🇩🇪"}
 NOME = {"en": "Inglês", "es": "Espanhol", "de": "Alemão"}
 NOME_EN = {"en": "English", "es": "Spanish", "de": "German"}          # para prompts do Flow/Gemini
 WHISPER = {"en": "en", "es": "es", "de": "de"}
-CTA = {"en": "COMMENT YES", "es": "COMENTA SÍ", "de": "KOMMENTIERE JA"}  # selo da última cena
+# Selo da última cena. "|" quebra a linha do selo (finalizar.build_ass).
+# DE desde 01/12/2026: o fim diz que o link está nos comentários (antes era KOMMENTIERE JA).
+CTA = {"en": "COMMENT YES", "es": "COMENTA SÍ", "de": "LINK IN DEN|KOMMENTAREN"}
+CTA_ANTIGOS = ("COMENTA SI", "KOMMENTIERE JA")  # selos padrão de antes: seguem o idioma do vídeo como os de hoje
 RODIZIO = {"en": "_Rodízio", "es": "_Rodízio ES", "de": "_Rodízio DE"}
 AVATAR_SUB = {"en": "", "es": "es", "de": "de"}                       # subpasta de AVATAR_DIR
 AVATAR_DRIVE = {"en": "Avatares", "es": "Avatares ES", "de": "Avatares DE"}
@@ -34,9 +37,23 @@ WHISPER_MODELO_RESERVA = "small"
 CTA_VERBOS = {
     "en": ("comment", "comments", "commenting", "commented"),
     "es": ("comenta", "comente", "comentar", "comentame", "comentenme", "comenten", "comentalo"),
-    "de": ("kommentiere", "kommentier", "kommentiert", "kommentieren", "kommentiers"),
+    # "Der Link ist in den Kommentaren"; o "kommentiere JA" de antes continua ancorando cenas já gravadas
+    "de": ("link", "links", "kommentiere", "kommentier", "kommentiert", "kommentieren", "kommentiers"),
 }
-CTA_PALAVRA = {"en": ("yes",), "es": ("si",), "de": ("ja",)}
+CTA_PALAVRA = {"en": ("yes",), "es": ("si",), "de": ("kommentaren", "kommentare", "kommentar", "kommis", "ja")}
+CTA_JANELA = {"de": 5}  # quantas palavras depois do verbo a palavra do CTA pode vir (padrão 3)
+
+# Alemão (01/12/2026): o ingrediente falado é aveia, nunca bicarbonato.
+INGREDIENTE_DE = "Haferflocken"
+CTA_FALA_DE = "Der Link ist in den Kommentaren."
+
+
+def selos_padrao() -> set[str]:
+    """Selos padrão (de hoje e de antes), em maiúsculas, com e sem a quebra de linha."""
+    out = set()
+    for c in list(CTA.values()) + list(CTA_ANTIGOS):
+        out |= {c.upper(), c.upper().replace("|", " ")}
+    return out
 
 # Vícios de fala removidos na limpeza (finalizar.py), nunca quando a palavra está no roteiro.
 # Comparados depois da normalização (sem acento): "äh" vira "ah". No espanhol "eh" fica de fora (é legítimo).

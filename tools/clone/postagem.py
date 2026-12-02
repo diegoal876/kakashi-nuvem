@@ -1592,14 +1592,18 @@ def roleta_gravar(body: dict) -> dict:
 # from 0h to 10h.
 FIM_DO_DIA_H = 11
 INTERVALO_PAGINA_S = 3 * 3600  # between two posts of the same Page
-HORA_LIMITE_H = 6  # the latest automatic time of a Roleta day: 6h of the next morning
+# 02/12/2026 (regra do usuário): o último horário automático passou de 6h para 10h30 da manhã seguinte, para caberem
+# os 3 vídeos por Página com 3h entre eles também quando o primeiro sai de madrugada (00h19, 03h19, 06h19).
+HORA_LIMITE_H = 10  # the latest automatic time of a Roleta day: 10h30 of the next morning
+HORA_LIMITE_M = 30
+LIMITE_TXT = f"{HORA_LIMITE_H}h{HORA_LIMITE_M:02d}" if HORA_LIMITE_M else f"{HORA_LIMITE_H}h"
 
 
 def _limite(dia: datetime) -> float:
-    """The latest automatic posting time of a Roleta day: HORA_LIMITE_H of the next morning (of the same day if it
-    were after FIM_DO_DIA_H)."""
+    """The latest automatic posting time of a Roleta day: HORA_LIMITE_H:HORA_LIMITE_M of the next morning (of the same
+    day if it were after FIM_DO_DIA_H)."""
     base = dia + timedelta(days=1) if HORA_LIMITE_H < FIM_DO_DIA_H else dia
-    return base.replace(hour=HORA_LIMITE_H, minute=0, second=0, microsecond=0).timestamp()
+    return base.replace(hour=HORA_LIMITE_H, minute=HORA_LIMITE_M, second=0, microsecond=0).timestamp()
 
 
 def dia_da_roleta(t: float | None = None) -> datetime:
@@ -1636,7 +1640,7 @@ def _da_pagina(pid: str, de: float, ate: float) -> list[dict]:
 
 def _vaga_no_dia(pid: str, dia: datetime, agora: float) -> int | None:
     """The Page's earliest time in that Roleta day at least INTERVALO_PAGINA_S away from its other posts: from its
-    first posting time (with broken minutes), or 15 min from now on the current day, until HORA_LIMITE_H (6h of the
+    first posting time (with broken minutes), or 15 min from now on the current day, until HORA_LIMITE_H (10h30 of the
     next morning)."""
     de, ate = _janela(dia)
     lim = min(ate, _limite(dia))
@@ -3509,10 +3513,10 @@ def _ineditos_por_pagina(posts: dict, agora: float, formatura: int = 0) -> tuple
 
 def _calc_horarios_aprendidos(por_pagina: dict[str, list], min_posts: int) -> dict[str, dict]:
     """27/11/2026 (item 15): a Page with min_posts new videos measured gets the 3 one-hour bands with the best median
-    score (views / the Page's median), at least INTERVALO_PAGINA_S apart and inside the posting window (11h to 6h),
+    score (views / the Page's median), at least INTERVALO_PAGINA_S apart and inside the posting window (11h to 10h30),
     instead of the default 11h/14h/17h. The radar's own faixa_horario has 6-hour bands, too wide to give 3 times 3h
     apart, so the bands here are of one hour."""
-    janela = (HORA_LIMITE_H - FIM_DO_DIA_H) % 24  # 19: from 11h to 5h, positions 0..18 of the Roleta day
+    janela = (HORA_LIMITE_H - FIM_DO_DIA_H) % 24  # 23: from 11h to 9h (one-hour bands that end by 10h30)
     passo = INTERVALO_PAGINA_S // 3600
     out = {}
     for pid, lista in por_pagina.items():
@@ -3742,7 +3746,7 @@ def _variar(item: dict, pid: str, t: int, agora: float | None = None) -> int:
     """27/11/2026: the minutes came from a hash (_horario), so 15 Pages of one app posted at 11h, 14h and 17h plus a
     few minutes every day. Now each video draws +-variacao_min once (random, kept in the item as variacao_s, so a
     placed video does not move at every pass) over its automatic time. The drawn time only stands if it keeps the rules:
-    inside the Roleta day's window (11h to 6h), 15 min from now, INTERVALO_PAGINA_S from the Page's other videos,
+    inside the Roleta day's window (11h to 10h30), 15 min from now, INTERVALO_PAGINA_S from the Page's other videos,
     ENVIO_INTERVALO_S from any other video and never on the hour; else half of it, else the time as it was.
     Caller holds `lock`."""
     v = int(fila["config"].get("variacao_min") or 0)
@@ -4223,7 +4227,7 @@ def lote(body: dict) -> str:
     threading.Thread(target=_sincronizar_nuvem, kwargs={"forcar": True}, daemon=True).start()
     wake.set()
     regra = (f" {fora_regra} ficaram em rascunho: a Pagina ja tem 3 videos no dia (ou o limite da Pagina nova) ou nao "
-             f"tem horario com 3h dos outros videos entre as {FIM_DO_DIA_H}h e as {HORA_LIMITE_H}h da manha seguinte."
+             f"tem horario com 3h dos outros videos entre as {FIM_DO_DIA_H}h e as {LIMITE_TXT} da manha seguinte."
              if fora_regra else "") + _txt_confirmar(confirmar)
     if not feitos:
         raise Recusa("Nenhum video agendado: escolha a Pagina deles primeiro." + regra)
@@ -4366,7 +4370,7 @@ def agendar_sugeridos(body: dict) -> str:
 
 def _vaga_dentro_das_regras(pid: str, agora: float) -> int | None:
     """For a draft whose suggested time is gone and that the panel did not place itself: the posting day, if the Page
-    has fewer than 3 videos there, at a time 3h away from its other posts and up to 6h of the next morning (never a
+    has fewer than 3 videos there, at a time 3h away from its other posts and up to 10h30 of the next morning (never a
     later day)."""
     for dia in _dias_postagem(agora):
         if len(_no_dia(pid, dia)) < _cota_total(pid, dia) and (t := _vaga_no_dia(pid, dia, agora)):
