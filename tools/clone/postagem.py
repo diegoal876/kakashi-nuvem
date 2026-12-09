@@ -278,6 +278,7 @@ _cfg0.setdefault("vaga_vazia_antecedencia_h", 12)  # ...once the slot is this cl
 _cfg0.setdefault("ensaio_diario", True)        # item 11: at noon, what "Agendar sugeridos" would schedule tomorrow
 _cfg0.setdefault("dm_conferida", {})           # item 7: page id -> "YYYY-MM-DD" the DM automation was checked by hand
 _cfg0.setdefault("exigir_dm", False)           # ...and with this on, a Page without it gets no new videos
+_cfg0.setdefault("etiqueta_ia", True)          # 09/12/2026: Facebook Reels go out with Meta's AI label (is_ai_generated)
 # 27/11/2026 (contingências, item 2): free space on the drive of output/, checked every hour
 _cfg0.setdefault("disco_aviso_gb", 5)          # below this, a Discord alert (at most once every 6h)
 _cfg0.setdefault("disco_minimo_gb", 1)         # below this, no new video is copied in (Drive, entrada, Kakashi) until freed
@@ -399,7 +400,12 @@ def e_reels(info: dict) -> bool:
     return info.get("h", 0) > info.get("w", 0) and 3 <= info.get("dur", 0) <= 90
 
 
-def fb_reels(pagina: dict, path: Path, legenda: str, quando=None) -> dict:
+def _recusou_ia(e: GraphError) -> bool:
+    """Meta refused the call because of is_ai_generated itself (an API version that does not know it), not the video."""
+    return "is_ai_generated" in str(e) and getattr(e, "code", None) != "incerto"
+
+
+def fb_reels(pagina: dict, path: Path, legenda: str, quando=None, ia: bool = False) -> dict:
     tok, pid = pagina["token"], pagina["id"]
     r = graph("POST", f"{pid}/video_reels", tok, upload_phase="start")
     vid = r["video_id"]
@@ -409,14 +415,25 @@ def fb_reels(pagina: dict, path: Path, legenda: str, quando=None) -> dict:
     fim = {"upload_phase": "finish", "video_id": vid, "description": legenda}
     fim.update({"video_state": "SCHEDULED", "scheduled_publish_time": int(quando)} if quando
                else {"video_state": "PUBLISHED"})
+    if ia:  # 09/12/2026: Meta's "AI info" label, self-declared on the finish (pedido do usuario: bloqueios sem a etiqueta)
+        fim["is_ai_generated"] = "true"
     try:  # start and upload alone publish nothing; the finish does
-        r = _publicar(graph, "POST", f"{pid}/video_reels", tok, **fim)
+        try:
+            r = _publicar(graph, "POST", f"{pid}/video_reels", tok, **fim)
+        except GraphError as e:
+            if not (ia and _recusou_ia(e)):
+                raise
+            # a refused parameter publishes nothing: the same finish again, without the label, and the item says so
+            fim.pop("is_ai_generated")
+            ia = False
+            _log(f"A Meta recusou a etiqueta de IA ({e}); o video foi sem ela · {pagina.get('nome', pid)}")
+            r = _publicar(graph, "POST", f"{pid}/video_reels", tok, **fim)
     except GraphError as e:
         e.video_id = vid  # recorded with an uncertain send, for whoever checks it at Meta
         raise
     if not r.get("success"):
         raise GraphError(f"a Meta nao confirmou a publicacao: {r}")
-    return {"id": vid, "tipo": "reels", "link": f"https://www.facebook.com/reel/{vid}"}
+    return {"id": vid, "tipo": "reels", "link": f"https://www.facebook.com/reel/{vid}", "ia": ia}
 
 
 def fb_video(pagina: dict, path: Path, legenda: str, quando=None) -> dict:
@@ -462,11 +479,13 @@ def ig_reels(pagina: dict, path: Path, legenda: str) -> dict:
     return {"id": mid, "tipo": "reels", "link": link}
 
 
-def _enviar(dest: str, pagina: dict, path: Path, legenda: str, info: dict, quando=None) -> dict:
+def _enviar(dest: str, pagina: dict, path: Path, legenda: str, info: dict, quando=None, ia: bool = False) -> dict:
+    """ia: Meta's AI label. Only the Facebook Reels API takes it (is_ai_generated); a plain Page video and Instagram
+    have no such field, so they go without it (the result says "ia": False)."""
     if dest.startswith("ig:"):
         return ig_reels(pagina, path, legenda)
     if e_reels(info):
-        return fb_reels(pagina, path, legenda, quando)
+        return fb_reels(pagina, path, legenda, quando, ia=ia)
     return fb_video(pagina, path, legenda, quando)
 
 
@@ -2496,6 +2515,7 @@ def _postar_devidos() -> None:
                 item["enviando_desde"], item["enviando_dest"] = int(time.time()), dest
                 _salvar()
             path, legenda, info = VIDEOS / item["arquivo"], item["legenda"], item["info"]
+            ia = bool(fila["config"].get("etiqueta_ia", True))  # 09/12/2026: switch "Etiqueta de IA" (Postagem)
             quando = item["quando"] if meta else None
             pagina = _pagina(pid)
             # A late video is checked on the Page before going out; a repost always is (since 15/11/2026): the same
@@ -2528,7 +2548,7 @@ def _postar_devidos() -> None:
         try:
             if not pagina:
                 raise GraphError("essa Pagina nao esta mais conectada")
-            res = _enviar(dest, pagina, path, legenda, info, quando)
+            res = _enviar(dest, pagina, path, legenda, info, quando, ia=ia)
             res["estado"] = "agendado_meta" if quando else "ok"
             if dest.startswith("ig:"):
                 res["conf"] = "ok"  # Instagram only answers once the Reel is out, with its link
@@ -4514,6 +4534,13 @@ def importar(body: dict) -> str:
 
 
 def configurar(body: dict) -> str:
+    if "etiqueta_ia" in body and "auto_kakashi" not in body:
+        ligar = bool(body.get("etiqueta_ia"))
+        with lock:
+            fila["config"]["etiqueta_ia"] = ligar
+            _salvar()
+        return ("Os Reels do Facebook vão sair com a etiqueta de IA da Meta." if ligar
+                else "Os Reels vão sair sem a etiqueta de IA.")
     ligar = bool(body.get("auto_kakashi"))
     if ligar and not fila["config"]["auto_kakashi"]:
         _marcar_vistos()
