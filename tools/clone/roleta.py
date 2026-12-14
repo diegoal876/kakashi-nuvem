@@ -38,6 +38,15 @@ def repostagem(p: dict | None) -> bool:
     return (p or {}).get("modelo") == "repostagem"
 
 
+def modelo_no_dia(S: dict, rid: str, data: str) -> str:
+    """13/12/2026: "repostagem" or "fases" for a Page on a day. A fixed day keeps the model each Page had when it was
+    fixed (the order of the Clonagem was made for it); a day not fixed yet follows the Page as it is now."""
+    entrada = (((S.get("dias") or {}).get(data) or {}).get("paginas") or {}).get(rid)
+    if entrada is not None:
+        return "repostagem" if entrada.get("modelo") == "repostagem" else "fases"
+    return "repostagem" if repostagem((S.get("paginas") or {}).get(rid)) else "fases"
+
+
 def fase_efetiva(p: dict | None) -> int:
     """The phase the old rules see: a Repostagem Page has none, so it counts as phase 1 (no official avatar kept)."""
     return 1 if repostagem(p) else ((p or {}).get("fase") or 1)
@@ -50,7 +59,9 @@ def _oficiais(S: dict, idioma: str | None = None) -> dict:
 
 
 AVATARES_POR_PAGINA = 3  # phases 1-2, one video of each a day (since 02/11/2026; it was 2)
-AVATARES_REPOSTAGEM = 1  # a Repostagem Page: 1 avatar a day, the same in all its new copies
+# 13/12/2026 (sequência de copies, decisão do usuário): a Página do Método roda as 3 copies do dia com um avatar
+# diferente em cada (A, B e C com 3 avatares); antes era 1 avatar por dia em todas as copies da Página
+AVATARES_REPOSTAGEM = 3
 
 
 def avatares_da_pagina(p: dict) -> int:
@@ -70,8 +81,11 @@ def _plano_idioma(S: dict, data: str, lang: str) -> dict[str, list]:
         dia_pags = dia.get("paginas") or {}
         # a paused Page gets nothing, even on a fixed day; a Page created after the day was fixed is included below,
         # with avatars the fixed Pages are not using (as the Roleta's "Incluir páginas novas" does)
-        manter = {pid: (e.get("avatares") or [])[:avatares_da_pagina(S["paginas"][pid])] for pid, e in dia_pags.items()
-                  if pid in ids_lang and not S["paginas"][pid].get("pausada")}
+        # 13/12/2026: how many avatars a fixed Page keeps follows the model it had on that day (modelo_no_dia), so a Page
+        # moved from the phases to the Repostagem after the day was fixed keeps its 3 avatars there
+        manter = {pid: (e.get("avatares") or [])[:(AVATARES_REPOSTAGEM if e.get("modelo") == "repostagem"
+                                                    else avatares_da_pagina({**S["paginas"][pid], "modelo": None}))]
+                  for pid, e in dia_pags.items() if pid in ids_lang and not S["paginas"][pid].get("pausada")}
         if manter and all(p["id"] in manter for p in pags):
             return manter
     k, of = _num_dia(data), _oficiais(S, lang)

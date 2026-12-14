@@ -648,6 +648,10 @@ def _roleta_entrar(paginas: list[dict], antes: set[str]) -> list[str]:
                 # 27/11/2026: its first posting day (the next Roleta day that has not started), for the ramp (_rampa)
                 "primeiroDia": (dia_da_roleta() + timedelta(days=1)).date().isoformat(),
                 "formatoFixo": "", "avatarOficial": None, "formatoViral": "", "novoViral": "", "historico": []}
+            rep = _rep()
+            if rep and hasattr(rep, "metodo_ativo") and rep.metodo_ativo():
+                # 13/12/2026 (Método): every Page runs the same model, so a new one enters it from its first day
+                S["paginas"][f"fb{p['id']}"].update(modelo="repostagem", repostagemDesde=int(time.time() * 1000))
             entram.append(p["nome"])
         if entram:
             S["alterada_em"] = int(time.time())
@@ -1721,6 +1725,9 @@ def _cabe_repostagem(rid: str, pid: str, dia: datetime, n: str | None, nome: str
     cota = rep.ineditos_do_dia(rid, dia.date().isoformat()) if rep else 2
     if len(itens) >= VAGAS_REPOSTAGEM or len(ineditos) >= cota:
         return False
+    if rep and hasattr(rep, "copia_cabe"):
+        # 13/12/2026 (Método): only a copy of the day's plan, which may repeat a copy the Page already tested
+        return rep.copia_cabe(rid, pid, dia, nome)
     return not (nome and rep and rep.copia_ja_na_pagina(pid, nome))
 
 
@@ -1731,7 +1738,7 @@ def _cabe(S: dict, rid: str, pid: str, dia: datetime, n: str | None = None, nome
     lim = _rampa(pid, dia, S, rid)  # 27/11/2026: a new Page posts less in its first days
     if lim is not None and len(_no_dia(pid, dia)) >= lim:
         return False
-    if roleta.repostagem(S["paginas"].get(rid)):
+    if roleta.modelo_no_dia(S, rid, dia.date().isoformat()) == "repostagem":  # 13/12/2026: the model of that day
         return _cabe_repostagem(rid, pid, dia, n, nome)
     por_avatar, por_pagina = COTA_FASE.get(S["paginas"].get(rid, {}).get("fase"), COTA_PADRAO)
     itens = _no_dia(pid, dia)
@@ -3886,8 +3893,11 @@ def _preencher_vagas_vazias(agora: float | None = None) -> int:
                     if not t or t - agora > antecedencia:
                         break
                     fases = not roleta.repostagem(p_r)
+                    metodo = not fases and rep and hasattr(rep, "metodo_ativo") and rep.metodo_ativo(data)
                     i = next((i for i in prontos if _idioma(i.get("idioma")) == lang
-                              and not _copia_ja_teve(pid, i["nome"], dia if fases else None)
+                              # 13/12/2026 (Método): only a copy of the day's plan; before it, never a copy it had
+                              and (rep.copia_cabe(rid, pid, dia, i["nome"]) if metodo
+                                   else not _copia_ja_teve(pid, i["nome"], dia if fases else None))
                               and not _md5_bloqueia(i, {pid})
                               and not (fases and _copia_do_dia_conflito(pid, dia, i["nome"]))), None)
                     if not i:
