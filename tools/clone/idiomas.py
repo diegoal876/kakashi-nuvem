@@ -3,9 +3,10 @@
 Cada idioma é uma estrutura isolada (avatares com numeração própria, _Rodízio próprio, Roleta própria).
 Para um idioma novo, acrescente uma linha em cada dicionário abaixo.
 
-14/12/2026 (decisão do usuário): "ed" é a frente de ED (disfunção erétil) para os EUA. É uma estrutura própria
-(avatares, Drive, _Rodízio, Roleta), mas FALA inglês: tudo o que é fala (Whisper, falas.json, voz, CTA falado,
-dublagem) usa fala(lang), que dá "en" para ela. Nunca recebe vídeo nem avatar do inglês, e vice-versa.
+14/12/2026 (decisão do usuário): "ed" é a frente de ED (disfunção erétil) para a Alemanha. É uma estrutura própria
+(avatares, Drive, _Rodízio, Roleta), mas FALA alemão, dublada do inglês como a perda de peso do alemão: tudo o que é
+fala (Whisper, voz, tradução, ritmo, CTA falado) usa fala(lang), que dá "de" para ela. A aveia (INGREDIENTE_DE) é só da
+perda de peso, nunca do ED. Nunca recebe vídeo nem avatar do alemão, e vice-versa.
 """
 from __future__ import annotations
 
@@ -16,19 +17,19 @@ PADRAO = "en"
 
 SIGLA = {"en": "EN", "es": "ES", "de": "DE", "ed": "ED"}
 BANDEIRA = {"en": "🇺🇸", "es": "🇪🇸", "de": "🇩🇪", "ed": "🩺"}
-NOME = {"en": "Inglês", "es": "Espanhol", "de": "Alemão", "ed": "ED EUA"}
-NOME_EN = {"en": "English", "es": "Spanish", "de": "German", "ed": "English"}  # para prompts do Flow/Gemini (a fala)
-WHISPER = {"en": "en", "es": "es", "de": "de", "ed": "en"}
-# Língua falada de cada estrutura: o ED fala inglês
-FALA = {"en": "en", "es": "es", "de": "de", "ed": "en"}
+NOME = {"en": "Inglês", "es": "Espanhol", "de": "Alemão", "ed": "ED Alemanha"}
+NOME_EN = {"en": "English", "es": "Spanish", "de": "German", "ed": "German"}  # para prompts do Flow/Gemini (a fala)
+WHISPER = {"en": "en", "es": "es", "de": "de", "ed": "de"}
+# Língua falada de cada estrutura: o ED fala alemão
+FALA = {"en": "en", "es": "es", "de": "de", "ed": "de"}
 # Selo da última cena. "|" quebra a linha do selo (finalizar.build_ass).
 # DE desde 01/12/2026: o fim diz que o link está nos comentários (antes era KOMMENTIERE JA).
-CTA = {"en": "COMMENT YES", "es": "COMENTA SÍ", "de": "LINK IN DEN|KOMMENTAREN", "ed": "COMMENT YES"}
+CTA = {"en": "COMMENT YES", "es": "COMENTA SÍ", "de": "LINK IN DEN|KOMMENTAREN", "ed": "LINK IN DEN|KOMMENTAREN"}
 CTA_ANTIGOS = ("COMENTA SI", "KOMMENTIERE JA")  # selos padrão de antes: seguem o idioma do vídeo como os de hoje
 RODIZIO = {"en": "_Rodízio", "es": "_Rodízio ES", "de": "_Rodízio DE", "ed": "_Rodízio ED"}
 AVATAR_SUB = {"en": "", "es": "es", "de": "de", "ed": "ed"}                       # subpasta de AVATAR_DIR
 AVATAR_DRIVE = {"en": "Avatares", "es": "Avatares ES", "de": "Avatares DE", "ed": "Avatares ED"}
-FALAS = {"en": "falas.json", "es": "falas_es.json", "de": "falas_de.json", "ed": "falas.json"}  # o ED fala o inglês da base
+FALAS = {"en": "falas.json", "es": "falas_es.json", "de": "falas_de.json", "ed": "falas_ed.json"}  # o ED tem a sua tradução alemã
 NOME_AVATAR = {"en": "avatar", "es": "avatar_es", "de": "avatar_de", "ed": "avatar_ed"}  # prefixo das pastas de saída
 PREF_CHAVE = {"en": "av", "es": "es_av", "de": "de_av", "ed": "ed_av"}               # ids dos avatares na Roleta
 CHAVE_RADAR = {"en": "", "es": "es:", "de": "de:", "ed": "ed:"}
@@ -36,7 +37,7 @@ SUFIXO = {"en": "", "es": "_es", "de": "_de", "ed": "_ed"}                      
 
 # Modelo do faster-whisper por idioma (finalizar.py). Um modelo que não está no PC cai para
 # WHISPER_MODELO_RESERVA sem erro e sem baixar nada (o turbo só entra quando já estiver em cache).
-WHISPER_MODELO = {"en": "small", "es": "large-v3-turbo", "de": "large-v3-turbo", "ed": "small"}
+WHISPER_MODELO = {"en": "small", "es": "large-v3-turbo", "de": "large-v3-turbo", "ed": "large-v3-turbo"}
 WHISPER_MODELO_RESERVA = "small"
 
 # Verbo e palavra do CTA falado (selo ancorado no verbo). Grafia já normalizada: minúsculas, sem acento.
@@ -47,9 +48,9 @@ CTA_VERBOS = {
     "de": ("link", "links", "kommentiere", "kommentier", "kommentiert", "kommentieren", "kommentiers"),
 }
 CTA_PALAVRA = {"en": ("yes",), "es": ("si",), "de": ("kommentaren", "kommentare", "kommentar", "kommis", "ja")}
-CTA_VERBOS["ed"] = CTA_VERBOS["en"]  # o ED fala inglês
-CTA_PALAVRA["ed"] = CTA_PALAVRA["en"]
-CTA_JANELA = {"de": 5}  # quantas palavras depois do verbo a palavra do CTA pode vir (padrão 3)
+CTA_VERBOS["ed"] = CTA_VERBOS["de"]  # o ED fala alemão
+CTA_PALAVRA["ed"] = CTA_PALAVRA["de"]
+CTA_JANELA = {"de": 5, "ed": 5}  # quantas palavras depois do verbo a palavra do CTA pode vir (padrão 3)
 
 # Alemão (01/12/2026): o ingrediente falado é aveia, nunca bicarbonato.
 INGREDIENTE_DE = "Haferflocken"
@@ -72,7 +73,7 @@ VICIOS = {
            "ahh", "aaa", "uhh", "ehm"),
     "de": ("äh", "ähm", "äähm", "öhm", "öh", "hm", "hmm", "mhm", "mm", "mmm", "ehm", "ähh"),
 }
-VICIOS["ed"] = VICIOS["en"]
+VICIOS["ed"] = VICIOS["de"]
 # Falhas de voz típicas do Veo (iguais em todo idioma)
 FALHAS_VOZ_VEO = ("oshou", "oshow", "ooohhss", "oohs", "aah", "aahs", "uuh", "uuhs")
 
@@ -83,7 +84,7 @@ def fala(lang) -> str:
 
 
 def dublado(lang) -> bool:
-    """True se a estrutura fala outra língua que não o inglês da base (ES, DE): precisa de tradução e dublagem."""
+    """True se a estrutura fala outra língua que não o inglês da base (ES, DE, ED): precisa de tradução e dublagem."""
     return fala(lang) != PADRAO
 
 
